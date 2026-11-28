@@ -6,7 +6,7 @@ from django.db.models import Q
 from .models import (
     Store, Category, SubCategory, Supplier, Section, HsnCode, Item, StockMovement, ItemImage,
     ItemVariant, Customer, SaleOrder, SaleOrderItem, OrderPaymentTransaction, VIPCardTransaction,
-    CounterPayout, DailyRegisterShift, AIDescriptionBatchJob, BrokenItemReport,
+    CounterPayout, DailyRegisterShift, SaleOrderEditLog, AIDescriptionBatchJob, BrokenItemReport,
     SupplierOrder, SupplierOrderItem, SupplierOrderAttachment, SupplierLedgerEntry
 )
 from .services import adjust_stock, generate_next_uid, report_broken_item
@@ -172,7 +172,7 @@ class SupplierSerializer(serializers.ModelSerializer):
                 # Sales for items from this supplier
                 item_ids = [it.id for it in items]
                 from inventory.models import SaleOrderItem
-                sale_items = SaleOrderItem.objects.filter(item_id__in=item_ids, is_return=False)
+                sale_items = SaleOrderItem.objects.filter(item_id__in=item_ids, is_return=False, sale_order__is_superseded=False).exclude(sale_order__status='cancelled')
                 sales_agg = sale_items.aggregate(
                     units=Sum('quantity'),
                     rev=Sum('total_price'),
@@ -269,7 +269,7 @@ class SupplierOrderItemSerializer(serializers.ModelSerializer):
         if not obj.item:
             return 0
         from django.db.models import Sum
-        sold = obj.item.sale_items.filter(is_return=False).aggregate(total=Sum('quantity'))['total'] or 0
+        sold = obj.item.sale_items.filter(is_return=False, sale_order__is_superseded=False).exclude(sale_order__status='cancelled').aggregate(total=Sum('quantity'))['total'] or 0
         return int(sold)
 
     def get_current_quantity(self, obj):
@@ -1817,7 +1817,7 @@ class CustomerSerializer(serializers.ModelSerializer):
     def get_total_outstanding_dues(self, obj):
         from decimal import Decimal
         from django.db.models import Sum
-        val = obj.sale_orders.filter(balance_due__gt=Decimal('0.00'), is_fully_paid=False).exclude(status='cancelled').aggregate(total=Sum('balance_due'))['total']
+        val = obj.sale_orders.filter(balance_due__gt=Decimal('0.00'), is_fully_paid=False, is_superseded=False).exclude(status='cancelled').aggregate(total=Sum('balance_due'))['total']
         return float(val or Decimal('0.00'))
 
     def get_recent_orders(self, obj):
@@ -1979,9 +1979,27 @@ class OrderPaymentTransactionSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at']
 
 
+class SaleOrderEditLogSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SaleOrderEditLog
+        fields = [
+            'id',
+            'sale_order',
+            'edited_by',
+            'edited_by_name',
+            'reason',
+            'changes_summary',
+            'previous_snapshot',
+            'new_snapshot',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
 class SaleOrderSerializer(serializers.ModelSerializer):
     items = SaleOrderItemSerializer(many=True, read_only=True)
     payments = OrderPaymentTransactionSerializer(many=True, read_only=True)
+    edit_logs = SaleOrderEditLogSerializer(many=True, read_only=True)
     store_name = serializers.CharField(source='store.name', read_only=True)
     store_address = serializers.CharField(source='store.address', read_only=True)
     store_city = serializers.CharField(source='store.city', read_only=True)
@@ -1994,6 +2012,7 @@ class SaleOrderSerializer(serializers.ModelSerializer):
     customer_display_name = serializers.SerializerMethodField()
     is_editable = serializers.SerializerMethodField()
     is_return = serializers.SerializerMethodField()
+    superseded_by_invoice = serializers.CharField(source='superseded_by.invoice_number', read_only=True, allow_null=True)
 
     class Meta:
         model = SaleOrder
@@ -2040,6 +2059,13 @@ class SaleOrderSerializer(serializers.ModelSerializer):
             'notes',
             'items',
             'payments',
+            'edit_logs',
+            'is_edited_bill',
+            'edited_from',
+            'edited_from_invoice',
+            'is_superseded',
+            'superseded_by',
+            'superseded_by_invoice',
             'is_editable',
             'is_return',
             'is_backdated',
@@ -2073,6 +2099,12 @@ class SaleOrderSerializer(serializers.ModelSerializer):
             'is_fully_paid',
             'is_editable',
             'is_return',
+            'is_edited_bill',
+            'edited_from',
+            'edited_from_invoice',
+            'is_superseded',
+            'superseded_by',
+            'superseded_by_invoice',
         ]
 
     def get_customer_display_name(self, obj):

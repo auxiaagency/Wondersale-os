@@ -25,11 +25,13 @@ import AdminSectionGoalsDashboard from './AdminSectionGoalsDashboard';
 import TimelineRangeSelector, { MONTH_NAMES } from './TimelineRangeSelector';
 import BrokenItemModal from './BrokenItemModal';
 import SectionInventoryViewer from './SectionInventoryViewer';
+import TicketPopupModal from './TicketPopupModal';
 import { formatPhoneNumber, handlePhoneInputChange, isValidPhoneNumber } from '../utils/phoneFormat';
 import {
   getPortalMe, updatePortalMe,
   getOwnerStaffDirectory, fetchStores, fetchSections,
   fetchMonthlyFinancialAnalysis,
+  fetchSupportTicketSummary,
 } from '../api';
 
 // ---- Helpers ---------------------------------------------------------------
@@ -1435,6 +1437,16 @@ function MyWorkspaceProfile({
 
 export default function EmployeePortalView({ currentUser, onBackToLauncher }) {
   const isOwner = currentUser?.role_details?.is_owner || currentUser?.role_details?.can_access_staff;
+
+  // Reviewer check (Owner, Manager, Admin)
+  const isTicketReviewer = useMemo(() => {
+    if (currentUser?.is_ticket_reviewer !== undefined) return Boolean(currentUser.is_ticket_reviewer);
+    if (currentUser?.is_owner || currentUser?.role_details?.is_owner) return true;
+    if (currentUser?.role_details?.can_access_staff || currentUser?.role_details?.is_admin) return true;
+    const roleName = (currentUser?.role_details?.name || currentUser?.role || '').toLowerCase();
+    return ['owner', 'manager', 'admin', 'administrator'].some((kw) => roleName.includes(kw));
+  }, [currentUser]);
+
   const [profile, setProfile]                   = useState(null);
   const [staffMembers, setStaffMembers]         = useState([]);
   const [stores, setStores]                     = useState([]);
@@ -1442,6 +1454,23 @@ export default function EmployeePortalView({ currentUser, onBackToLauncher }) {
   const [loading, setLoading]                   = useState(true);
   const [activeTab, setActiveTab]               = useState(isOwner ? 'tasks' : 'tasks');
   const [inspectedMember, setInspectedMember]   = useState(null);
+
+  // Support Tickets State
+  const [showTicketModal, setShowTicketModal]   = useState(false);
+  const [ticketSummary, setTicketSummary]       = useState({ pending: 0, ongoing: 0, badge_count: 0 });
+
+  const loadTicketSummary = useCallback(async () => {
+    try {
+      const summary = await fetchSupportTicketSummary();
+      setTicketSummary(summary || { pending: 0, ongoing: 0, badge_count: 0 });
+    } catch {
+      // Graceful fallback during rolling updates
+    }
+  }, []);
+
+  useEffect(() => {
+    loadTicketSummary();
+  }, [loadTicketSummary]);
 
   useEffect(() => {
     (async () => {
@@ -1568,8 +1597,87 @@ export default function EmployeePortalView({ currentUser, onBackToLauncher }) {
           </div>
         </div>
 
-        {/* Right: Quick Indicators */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        {/* Right: Quick Indicators & Support Ticket Button */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          {/* Support Ticket Action Button */}
+          {isTicketReviewer ? (
+            <button
+              type="button"
+              onClick={() => setShowTicketModal(true)}
+              className="btn btn-secondary"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '7px',
+                padding: '6px 14px',
+                borderRadius: 'var(--radius-pill)',
+                fontSize: '0.8rem',
+                fontWeight: 700,
+                border: '1px solid rgba(245, 158, 11, 0.4)',
+                background: ticketSummary.pending > 0 ? 'rgba(245, 158, 11, 0.16)' : 'var(--bg-surface)',
+                color: ticketSummary.pending > 0 ? '#f59e0b' : 'var(--text-primary)',
+                cursor: 'pointer',
+                transition: 'all 0.18s ease',
+              }}
+              title="Inspect, approve, reject, and resolve raised employee tickets"
+            >
+              <span style={{ fontSize: '0.85rem' }}>🎫</span>
+              <span>Raised Tickets</span>
+              {ticketSummary.badge_count > 0 && (
+                <span
+                  style={{
+                    padding: '1px 7px',
+                    borderRadius: '10px',
+                    fontSize: '0.72rem',
+                    fontWeight: 800,
+                    background: ticketSummary.pending > 0 ? '#f59e0b' : '#0284c7',
+                    color: '#fff',
+                  }}
+                >
+                  {ticketSummary.badge_count}
+                </span>
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowTicketModal(true)}
+              className="btn btn-secondary"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '7px',
+                padding: '6px 14px',
+                borderRadius: 'var(--radius-pill)',
+                fontSize: '0.8rem',
+                fontWeight: 700,
+                border: '1px solid rgba(2, 132, 199, 0.4)',
+                background: ticketSummary.badge_count > 0 ? 'rgba(2, 132, 199, 0.12)' : 'var(--bg-surface)',
+                color: 'var(--text-primary)',
+                cursor: 'pointer',
+                transition: 'all 0.18s ease',
+              }}
+              title="Raise operational blocker, past bill edit, equipment issue, or stock discrepancy"
+            >
+              <span style={{ fontSize: '0.85rem' }}>🎫</span>
+              <span>Raise Ticket</span>
+              {ticketSummary.badge_count > 0 && (
+                <span
+                  style={{
+                    padding: '1px 7px',
+                    borderRadius: '10px',
+                    fontSize: '0.72rem',
+                    fontWeight: 800,
+                    background: '#0284c7',
+                    color: '#fff',
+                  }}
+                >
+                  {ticketSummary.badge_count}
+                </span>
+              )}
+            </button>
+          )}
+
           <div
             className="glass-panel"
             style={{
@@ -1746,6 +1854,16 @@ export default function EmployeePortalView({ currentUser, onBackToLauncher }) {
           />
         )}
       </div>
+
+      {/* Support Ticket Modal (Creation for Staff, Queue & Actions for Reviewers) */}
+      {showTicketModal && (
+        <TicketPopupModal
+          currentUser={profile || currentUser}
+          isReviewer={isTicketReviewer}
+          onClose={() => setShowTicketModal(false)}
+          onTicketsUpdated={loadTicketSummary}
+        />
+      )}
 
       <style>{`
         .spin {

@@ -1,4 +1,5 @@
 import json
+import re
 from decimal import Decimal
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime, parse_date
@@ -56,6 +57,8 @@ from .models import (
     VIPCardTransaction,
     CounterPayout,
     DailyRegisterShift,
+    SaleOrderEditLog,
+    ItemVariant,
     Supplier,
     Section,
     HsnCode,
@@ -281,7 +284,7 @@ class SupplierViewSet(viewsets.ModelViewSet):
                 metrics_map[s_id]['items_count'] += 1
 
             # 2. Sales per supplier
-            sales_qs = SaleOrderItem.objects.filter(item__supplier__isnull=False, is_return=False)
+            sales_qs = SaleOrderItem.objects.filter(item__supplier__isnull=False, is_return=False, sale_order__is_superseded=False).exclude(sale_order__status='cancelled')
             if store_id:
                 sales_qs = sales_qs.filter(sale_order__store_id=store_id)
             
@@ -421,7 +424,7 @@ class SupplierViewSet(viewsets.ModelViewSet):
 
         # Sales of products from this supplier
         item_ids = list(items_qs.values_list('id', flat=True))
-        sale_items_qs = SaleOrderItem.objects.filter(item_id__in=item_ids)
+        sale_items_qs = SaleOrderItem.objects.filter(item_id__in=item_ids, sale_order__is_superseded=False).exclude(sale_order__status='cancelled')
         if store_id:
             sale_items_qs = sale_items_qs.filter(sale_order__store_id=store_id)
         if start_date:
@@ -3344,7 +3347,7 @@ class SaleOrderViewSet(viewsets.ModelViewSet):
     """
     Point of Sale sales orders and billing checkout endpoint.
     """
-    queryset = SaleOrder.objects.prefetch_related('items', 'items__item').select_related('store', 'customer', 'cashier').all()
+    queryset = SaleOrder.objects.prefetch_related('items', 'items__item', 'payments', 'edit_logs').select_related('store', 'customer', 'cashier').all()
     serializer_class = SaleOrderSerializer
     pagination_class = OptionalPageNumberPagination
 
@@ -3909,6 +3912,537 @@ class SaleOrderViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK
         )
 
+    @action(detail=True, methods=['patch'], url_path='edit-bill')
+    def edit_bill(self, request, pk=None):
+        """
+        Admin / Owner ONLY endpoint to edit a past SaleOrder safely and atomically using an immutable-log model:
+        - Preserves the original SaleOrder intact at its original timestamp & color, marking only is_superseded=True.
+        - Creates a NEW amended SaleOrder entry at the current timestamp (is_edited_bill=True, edited_from=order)
+          sharing all unchanged details from the original order except for the modifications.
+        - Synchronizes Inventory Stock (StockMovement deltas), Customer balances, Payments, Closed Register Shifts,
+          and writes an immutable SaleOrderEditLog.
+        """
+        from django.db import transaction as db_transaction
+        from django.db.models import Sum
+        from staff.permissions import is_bill_admin
+
+        staff = get_current_staff(request)
+        if not staff:
+            return Response({'error': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+        if not is_bill_admin(staff):
+            return Response(
+                {'error': 'Permission denied: Only Admin or Owner accounts can edit past bills.'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        order = self.get_object()
+
+        # Guardrails: return/refund/cancelled/already-superseded orders cannot be forked/edited directly
+        if order.is_superseded:
+            target_inv = order.superseded_by.invoice_number if order.superseded_by else 'newer edited version'
+            return Response(
+                {'error': f'This bill has already been edited into {target_inv}. Please edit the latest version instead.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if (
+            (order.invoice_number and order.invoice_number.startswith('RET-'))
+            or order.return_reference
+            or order.status in (SaleOrder.STATUS_REFUNDED, SaleOrder.STATUS_CANCELLED)
+        ):
+            return Response(
+                {'error': 'Return, refund, or cancelled bills cannot be edited directly.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        reason = (request.data.get('reason') or '').strip()
+        if not reason:
+            return Response(
+                {'error': 'A reason explaining the past bill modification is mandatory.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        def _snapshot(ord_obj):
+            return {
+                'customer_name': ord_obj.customer_name,
+                'customer_phone': ord_obj.customer_phone,
+                'customer_gst_number': ord_obj.customer_gst_number,
+                'payment_method': ord_obj.payment_method,
+                'initial_payment_method': ord_obj.initial_payment_method,
+                'split_cash_amount': str(ord_obj.split_cash_amount),
+                'split_upi_amount': str(ord_obj.split_upi_amount),
+                'subtotal': str(ord_obj.subtotal),
+                'discount_amount': str(ord_obj.discount_amount),
+                'tax_amount': str(ord_obj.tax_amount),
+                'total_amount': str(ord_obj.total_amount),
+                'amount_paid': str(ord_obj.amount_paid),
+                'balance_due': str(ord_obj.balance_due),
+                'status': ord_obj.status,
+                'notes': ord_obj.notes,
+                'items': [
+                    {
+                        'id': it.id,
+                        'item_id': it.item_id,
+                        'item_uid': it.item_uid,
+                        'item_name': it.item_name,
+                        'quantity': it.quantity,
+                        'unit_selling_price': str(it.unit_selling_price),
+                        'total_price': str(it.total_price),
+                    }
+                    for it in ord_obj.items.all()
+                ]
+            }
+
+        def _generate_edited_invoice_number(src_inv: str) -> str:
+            base_inv = re.sub(r'-E\d+$', '', src_inv or 'INV')
+            prefix = f"{base_inv[:54]}-E"
+            seq = 1
+            while SaleOrder.objects.filter(invoice_number=f"{prefix}{seq}").exists():
+                seq += 1
+            return f"{prefix}{seq}"
+
+        with db_transaction.atomic():
+            order = SaleOrder.objects.select_for_update().get(pk=order.pk)
+            if order.is_superseded:
+                return Response({'error': 'Bill was concurrently edited by another admin.'}, status=status.HTTP_409_CONFLICT)
+
+            prev_snapshot = _snapshot(order)
+
+            old_total = Decimal(str(order.total_amount or '0.00'))
+            old_payment_method = order.payment_method
+            old_customer = Customer.objects.select_for_update().filter(pk=order.customer_id).first() if order.customer_id else None
+            old_phone = order.customer_phone or ''
+
+            # Resolve customer & GSTIN
+            req_phone = request.data.get('customer_phone')
+            req_name = request.data.get('customer_name')
+            req_gst = request.data.get('customer_gst_number')
+            new_gst = str(req_gst).strip() if req_gst is not None else (order.customer_gst_number or '')
+
+            cleaned_phone = re.sub(r'\D', '', str(req_phone or ''))
+            if len(cleaned_phone) == 12 and cleaned_phone.startswith('91'):
+                cleaned_phone = cleaned_phone[2:]
+            target_phone = cleaned_phone if len(cleaned_phone) == 10 else old_phone
+            target_name = str(req_name).strip() if req_name is not None else order.customer_name
+
+            # Validate Line Items BEFORE creating new_order
+            incoming_items = request.data.get('items')
+            existing_lines = {line.id: line for line in order.items.select_related('item', 'variant', 'hsn_code').all()}
+            prepared_lines = []
+            affected_items = set()
+            old_item_qty_map = {}
+            new_item_qty_map = {}
+            items_changed = False
+
+            for line in existing_lines.values():
+                if line.item_id:
+                    old_item_qty_map[line.item_id] = old_item_qty_map.get(line.item_id, 0) + int(line.quantity)
+                    affected_items.add(line.item_id)
+
+            new_subtotal = Decimal('0.00')
+            if incoming_items is not None:
+                if not isinstance(incoming_items, list) or len(incoming_items) == 0:
+                    return Response({'error': 'A bill must contain at least one line item.'}, status=status.HTTP_400_BAD_REQUEST)
+
+                kept_line_ids = set()
+                for entry in incoming_items:
+                    line_id = entry.get('id')
+                    try:
+                        qty = int(entry.get('quantity', 1))
+                        unit_sp = Decimal(str(entry.get('unit_selling_price', '0'))).quantize(Decimal('0.01'))
+                    except Exception:
+                        return Response({'error': 'Invalid quantity or unit price in line items.'}, status=status.HTTP_400_BAD_REQUEST)
+
+                    if qty <= 0 or unit_sp < Decimal('0.00'):
+                        return Response({'error': 'Line item quantity must be positive and price non-negative.'}, status=status.HTTP_400_BAD_REQUEST)
+
+                    line_total = (unit_sp * qty).quantize(Decimal('0.01'))
+                    new_subtotal += line_total
+
+                    if line_id and int(line_id) in existing_lines:
+                        src_line = existing_lines[int(line_id)]
+                        if qty < (src_line.returned_quantity or 0):
+                            return Response(
+                                {'error': f'Cannot reduce "{src_line.item_name}" below already returned quantity ({src_line.returned_quantity}).'},
+                                status=status.HTTP_400_BAD_REQUEST
+                            )
+                        if src_line.quantity != qty or src_line.unit_selling_price != unit_sp:
+                            items_changed = True
+                        kept_line_ids.add(src_line.id)
+                        prepared_lines.append({
+                            'item': src_line.item,
+                            'variant': src_line.variant,
+                            'variant_name': src_line.variant_name,
+                            'item_name': src_line.item_name,
+                            'item_uid': src_line.item_uid,
+                            'unit_cost_price': src_line.unit_cost_price,
+                            'unit_selling_price': unit_sp,
+                            'unit_mrp': src_line.unit_mrp,
+                            'quantity': qty,
+                            'returned_quantity': src_line.returned_quantity,
+                            'total_price': line_total,
+                            'hsn_code': src_line.hsn_code,
+                            'hsn_code_snapshot': src_line.hsn_code_snapshot,
+                            'hsn_gst_rate_snapshot': src_line.hsn_gst_rate_snapshot,
+                        })
+                        if src_line.item_id:
+                            new_item_qty_map[src_line.item_id] = new_item_qty_map.get(src_line.item_id, 0) + qty
+                            affected_items.add(src_line.item_id)
+                    else:
+                        items_changed = True
+                        cat_item = None
+                        cat_item_id = entry.get('item') or entry.get('item_id')
+                        if cat_item_id:
+                            cat_item = Item.objects.select_for_update().filter(pk=cat_item_id).first()
+                        var_obj = ItemVariant.objects.filter(pk=entry.get('variant')).first() if entry.get('variant') else None
+                        prepared_lines.append({
+                            'item': cat_item,
+                            'variant': var_obj,
+                            'variant_name': var_obj.name if var_obj else (entry.get('variant_name') or ''),
+                            'item_name': (entry.get('item_name') or (cat_item.name if cat_item else 'Item'))[:255],
+                            'item_uid': (entry.get('item_uid') or (cat_item.uid if cat_item else 'MANUAL'))[:64],
+                            'unit_cost_price': cat_item.cost_price if cat_item else Decimal(str(entry.get('unit_cost_price') or '0.00')),
+                            'unit_selling_price': unit_sp,
+                            'unit_mrp': cat_item.mrp if cat_item else None,
+                            'quantity': qty,
+                            'returned_quantity': 0,
+                            'total_price': line_total,
+                            'hsn_code': cat_item.hsn_code if cat_item else None,
+                            'hsn_code_snapshot': (cat_item.hsn_code.code if (cat_item and cat_item.hsn_code) else ''),
+                            'hsn_gst_rate_snapshot': (cat_item.hsn_code.gst_rate if (cat_item and cat_item.hsn_code) else None),
+                        })
+                        if cat_item:
+                            new_item_qty_map[cat_item.id] = new_item_qty_map.get(cat_item.id, 0) + qty
+                            affected_items.add(cat_item.id)
+
+                for old_id, old_line in existing_lines.items():
+                    if old_id not in kept_line_ids:
+                        if (old_line.returned_quantity or 0) > 0:
+                            return Response(
+                                {'error': f'Cannot remove "{old_line.item_name}" because units have already been returned.'},
+                                status=status.HTTP_400_BAD_REQUEST
+                            )
+                        items_changed = True
+            else:
+                new_subtotal = Decimal(str(order.subtotal or '0.00'))
+                for src_line in existing_lines.values():
+                    prepared_lines.append({
+                        'item': src_line.item,
+                        'variant': src_line.variant,
+                        'variant_name': src_line.variant_name,
+                        'item_name': src_line.item_name,
+                        'item_uid': src_line.item_uid,
+                        'unit_cost_price': src_line.unit_cost_price,
+                        'unit_selling_price': src_line.unit_selling_price,
+                        'unit_mrp': src_line.unit_mrp,
+                        'quantity': src_line.quantity,
+                        'returned_quantity': src_line.returned_quantity,
+                        'total_price': src_line.total_price,
+                        'hsn_code': src_line.hsn_code,
+                        'hsn_code_snapshot': src_line.hsn_code_snapshot,
+                        'hsn_gst_rate_snapshot': src_line.hsn_gst_rate_snapshot,
+                    })
+                    if src_line.item_id:
+                        new_item_qty_map[src_line.item_id] = new_item_qty_map.get(src_line.item_id, 0) + int(src_line.quantity)
+
+            # Discount, tax, total
+            try:
+                discount_amt = Decimal(str(request.data.get('discount_amount', order.discount_amount or '0.00'))).quantize(Decimal('0.01'))
+                tax_amt = Decimal(str(request.data.get('tax_amount', order.tax_amount or '0.00'))).quantize(Decimal('0.01'))
+            except Exception:
+                return Response({'error': 'Invalid discount or tax amount.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            if discount_amt < Decimal('0.00') or tax_amt < Decimal('0.00'):
+                return Response({'error': 'Discount and tax cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            vip_disc = Decimal(str(order.vip_discount_amount or '0.00'))
+            new_total = max(Decimal('0.00'), new_subtotal - discount_amt - vip_disc + tax_amt).quantize(Decimal('0.01'))
+            new_notes = (request.data.get('notes') or '').strip() if 'notes' in request.data else (order.notes or '')
+
+            # Payment calculations
+            new_pm = (request.data.get('payment_method') or order.payment_method or 'cash').strip().lower()
+            valid_pms = {
+                SaleOrder.PAYMENT_CASH, SaleOrder.PAYMENT_UPI, SaleOrder.PAYMENT_CARD,
+                SaleOrder.PAYMENT_VIP_CARD, SaleOrder.PAYMENT_SPLIT, SaleOrder.PAYMENT_PARTIAL,
+                SaleOrder.PAYMENT_OTHER
+            }
+            if new_pm not in valid_pms:
+                return Response({'error': f'Unsupported payment method: {new_pm}'}, status=status.HTTP_400_BAD_REQUEST)
+
+            subsequent_payments = list(order.payments.exclude(notes__startswith='Initial'))
+            subsequent_paid_sum = sum((p.amount for p in subsequent_payments), Decimal('0.00'))
+
+            new_split_cash = Decimal('0.00')
+            new_split_upi = Decimal('0.00')
+            new_init_pm = ''
+
+            if new_pm == SaleOrder.PAYMENT_SPLIT:
+                try:
+                    new_split_cash = Decimal(str(request.data.get('split_cash_amount', '0'))).quantize(Decimal('0.01'))
+                    new_split_upi = Decimal(str(request.data.get('split_upi_amount', '0'))).quantize(Decimal('0.01'))
+                except Exception:
+                    return Response({'error': 'Invalid split cash/UPI amounts.'}, status=status.HTTP_400_BAD_REQUEST)
+                if new_split_cash < 0 or new_split_upi < 0:
+                    return Response({'error': 'Split amounts cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST)
+                initial_paid = (new_split_cash + new_split_upi).quantize(Decimal('0.01'))
+                if initial_paid + subsequent_paid_sum != new_total and 'amount_paid' not in request.data:
+                    if abs((initial_paid + subsequent_paid_sum) - new_total) > Decimal('0.01'):
+                        return Response(
+                            {'error': f'Split cash (₹{new_split_cash}) + UPI (₹{new_split_upi}) + settlements (₹{subsequent_paid_sum}) must equal total ₹{new_total}.'},
+                            status=status.HTTP_400_BAD_REQUEST
+                        )
+                new_amount_paid = min(new_total, initial_paid + subsequent_paid_sum).quantize(Decimal('0.01'))
+            elif new_pm == SaleOrder.PAYMENT_PARTIAL:
+                new_init_pm = (request.data.get('initial_payment_method') or order.initial_payment_method or 'cash').strip().lower()
+                try:
+                    req_paid = Decimal(str(request.data.get('amount_paid', order.amount_paid or '0'))).quantize(Decimal('0.01'))
+                except Exception:
+                    return Response({'error': 'Invalid amount paid for partial payment.'}, status=status.HTTP_400_BAD_REQUEST)
+                new_amount_paid = max(subsequent_paid_sum, min(new_total, req_paid)).quantize(Decimal('0.01'))
+                initial_paid = max(Decimal('0.00'), new_amount_paid - subsequent_paid_sum).quantize(Decimal('0.01'))
+            else:
+                new_amount_paid = new_total
+                initial_paid = max(Decimal('0.00'), new_total - subsequent_paid_sum).quantize(Decimal('0.01'))
+
+            new_balance_due = max(Decimal('0.00'), new_total - new_amount_paid).quantize(Decimal('0.01'))
+            new_is_fully_paid = (new_balance_due <= Decimal('0.00'))
+            new_status = SaleOrder.STATUS_COMPLETED if new_is_fully_paid else SaleOrder.STATUS_PARTIAL
+
+            # Customer & VIP validation/reconciliation
+            old_vip_amt = old_total if old_payment_method == SaleOrder.PAYMENT_VIP_CARD else Decimal('0.00')
+            new_vip_amt = new_total if new_pm == SaleOrder.PAYMENT_VIP_CARD else Decimal('0.00')
+
+            target_customer = old_customer
+            if target_phone != old_phone and target_phone:
+                if old_payment_method == SaleOrder.PAYMENT_VIP_CARD or new_pm == SaleOrder.PAYMENT_VIP_CARD:
+                    return Response(
+                        {'error': 'Cannot reassign customer on a VIP Card paid bill directly. Change payment mode away from VIP Card first.'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+            # Create the NEW edited SaleOrder entry at current timestamp
+            new_inv = _generate_edited_invoice_number(order.invoice_number)
+            new_order = SaleOrder.objects.create(
+                invoice_number=new_inv,
+                store=order.store,
+                cashier=order.cashier,
+                cashier_name=order.cashier_name,
+                customer=target_customer,
+                customer_phone=target_phone,
+                customer_name=target_name,
+                customer_gst_number=new_gst,
+                subtotal=new_subtotal.quantize(Decimal('0.01')),
+                tax_amount=tax_amt,
+                discount_amount=discount_amt,
+                vip_card_uid=order.vip_card_uid,
+                vip_discount_amount=vip_disc,
+                split_cash_amount=new_split_cash,
+                split_upi_amount=new_split_upi,
+                total_amount=new_total,
+                payment_method=new_pm,
+                initial_payment_method=new_init_pm,
+                amount_paid=new_amount_paid,
+                balance_due=new_balance_due,
+                is_fully_paid=new_is_fully_paid,
+                status=new_status,
+                notes=new_notes,
+                is_backdated=order.is_backdated,
+                entry_source=order.entry_source,
+                entered_by=staff,
+                inventory_deducted=order.inventory_deducted,
+                register_shift=order.register_shift,
+                created_at=timezone.now(),
+                is_edited_bill=True,
+                edited_from=order,
+                edited_from_invoice=order.invoice_number,
+                is_superseded=False,
+            )
+
+            # Create line items for new_order
+            for pl in prepared_lines:
+                SaleOrderItem.objects.create(sale_order=new_order, **pl)
+
+            # Apply Inventory StockMovement deltas comparing new_item_qty_map vs old_item_qty_map
+            track_stock = (not order.is_backdated) or order.inventory_deducted
+            if track_stock and affected_items:
+                for item_pk in affected_items:
+                    old_q = old_item_qty_map.get(item_pk, 0)
+                    new_q = new_item_qty_map.get(item_pk, 0)
+                    diff_sold = new_q - old_q
+                    if diff_sold != 0:
+                        item_obj = Item.objects.select_for_update().filter(pk=item_pk).first()
+                        if item_obj:
+                            StockMovement.objects.create(
+                                item=item_obj,
+                                change=-diff_sold,
+                                reason=StockMovement.REASON_AUDIT_CORRECTION,
+                                note=f"Admin Bill Edit {order.invoice_number} -> {new_inv}: qty adjusted from {old_q} to {new_q} ({reason[:70]})",
+                                performed_by=staff
+                            )
+                            total_stock = StockMovement.objects.filter(item=item_obj).aggregate(total=Sum('change'))['total'] or 0
+                            item_obj.quantity = max(0, total_stock)
+                            item_obj.save(update_fields=['quantity', 'updated_at'])
+
+            # Create payment transactions for new_order
+            if new_pm == SaleOrder.PAYMENT_SPLIT:
+                if new_split_cash > Decimal('0.00'):
+                    OrderPaymentTransaction.objects.create(
+                        order=new_order, store=new_order.store, amount=new_split_cash,
+                        payment_method='cash', collected_by=order.cashier or staff,
+                        collected_by_name=order.cashier_name or staff.name,
+                        notes=f"Initial Split Payment (Cash) [Edited from {order.invoice_number}] #{new_inv}"
+                    )
+                if new_split_upi > Decimal('0.00'):
+                    OrderPaymentTransaction.objects.create(
+                        order=new_order, store=new_order.store, amount=new_split_upi,
+                        payment_method='upi', collected_by=order.cashier or staff,
+                        collected_by_name=order.cashier_name or staff.name,
+                        notes=f"Initial Split Payment (UPI) [Edited from {order.invoice_number}] #{new_inv}"
+                    )
+            elif initial_paid > Decimal('0.00'):
+                tx_pm = new_init_pm if new_pm == SaleOrder.PAYMENT_PARTIAL else (
+                    new_pm if new_pm in ('cash', 'upi', 'card') else 'other'
+                )
+                OrderPaymentTransaction.objects.create(
+                    order=new_order, store=new_order.store, amount=initial_paid,
+                    payment_method=tx_pm, collected_by=order.cashier or staff,
+                    collected_by_name=order.cashier_name or staff.name,
+                    notes=f"Initial Payment [Edited from {order.invoice_number}] #{new_inv}" + (f" (Due: ₹{new_balance_due})" if new_balance_due > 0 else "")
+                )
+
+            # Clone subsequent due settlement payments onto new_order so settlement history transfers cleanly
+            for sub_tx in subsequent_payments:
+                OrderPaymentTransaction.objects.create(
+                    order=new_order, store=sub_tx.store, amount=sub_tx.amount,
+                    payment_method=sub_tx.payment_method, collected_by=sub_tx.collected_by,
+                    collected_by_name=sub_tx.collected_by_name,
+                    transaction_reference=sub_tx.transaction_reference,
+                    notes=sub_tx.notes
+                )
+
+            # Sync Customer & VIP Card stats
+            if target_phone != old_phone and target_phone:
+                if old_customer:
+                    old_customer.total_spent = max(Decimal('0.00'), (old_customer.total_spent or Decimal('0.00')) - old_total).quantize(Decimal('0.01'))
+                    old_customer.total_purchases_count = max(0, (old_customer.total_purchases_count or 1) - 1)
+                    old_customer.save(update_fields=['total_spent', 'total_purchases_count', 'updated_at'])
+
+                new_cust, _ = Customer.objects.select_for_update().get_or_create(
+                    phone=target_phone,
+                    defaults={'name': target_name, 'store': order.store}
+                )
+                if target_name:
+                    new_cust.name = target_name
+                new_cust.total_purchases_count = (new_cust.total_purchases_count or 0) + 1
+                new_cust.total_spent = ((new_cust.total_spent or Decimal('0.00')) + new_total).quantize(Decimal('0.01'))
+                if not new_cust.store_id:
+                    new_cust.store = order.store
+                new_cust.save()
+                new_order.customer = new_cust
+                new_order.customer_name = target_name or new_cust.name
+                new_order.save(update_fields=['customer', 'customer_name'])
+            elif old_customer:
+                if target_name and target_name != old_customer.name:
+                    old_customer.name = target_name
+                delta_spent = new_total - old_total
+                old_customer.total_spent = max(Decimal('0.00'), (old_customer.total_spent or Decimal('0.00')) + delta_spent).quantize(Decimal('0.01'))
+                vip_delta = new_vip_amt - old_vip_amt
+                if vip_delta != Decimal('0.00'):
+                    if vip_delta > Decimal('0.00') and (old_customer.vip_card_balance or Decimal('0.00')) < vip_delta:
+                        return Response(
+                            {'error': f'Insufficient VIP Card balance (₹{old_customer.vip_card_balance}) to cover additional ₹{vip_delta}.'},
+                            status=status.HTTP_400_BAD_REQUEST
+                        )
+                    old_customer.vip_card_balance = ((old_customer.vip_card_balance or Decimal('0.00')) - vip_delta).quantize(Decimal('0.01'))
+                    VIPCardTransaction.objects.create(
+                        customer=old_customer,
+                        store=order.store,
+                        card_uid=order.vip_card_uid or old_customer.vip_card_uid,
+                        transaction_type=VIPCardTransaction.TYPE_REFUND if vip_delta < 0 else VIPCardTransaction.TYPE_DEBIT,
+                        amount=abs(vip_delta),
+                        balance_after=old_customer.vip_card_balance,
+                        notes=f"Admin Bill Edit {order.invoice_number} -> {new_inv}: {reason[:70]}"
+                    )
+                old_customer.save()
+
+            # Mark original bill ONLY as superseded while keeping ALL original data & visual appearance intact!
+            order.is_superseded = True
+            order.superseded_by = new_order
+            order.save(update_fields=['is_superseded', 'superseded_by', 'updated_at'])
+
+            # Recompute Closed Register Shift if applicable
+            linked_shift = None
+            if order.register_shift_id:
+                linked_shift = DailyRegisterShift.objects.select_for_update().filter(pk=order.register_shift_id).first()
+            if not linked_shift and not order.is_backdated:
+                shift_qs = DailyRegisterShift.objects.select_for_update().filter(
+                    store=order.store,
+                    opened_at__lte=order.created_at
+                ).filter(Q(closed_at__gte=order.created_at) | Q(status=DailyRegisterShift.STATUS_OPEN))
+                if order.cashier_id:
+                    linked_shift = shift_qs.filter(cashier_id=order.cashier_id).order_by('-opened_at').first()
+                if not linked_shift:
+                    linked_shift = shift_qs.order_by('-opened_at').first()
+
+            if linked_shift and linked_shift.status == DailyRegisterShift.STATUS_CLOSED and linked_shift.closed_at:
+                eff_open = min(linked_shift.opened_at, linked_shift.closed_at)
+                shift_sales = SaleOrder.objects.filter(
+                    Q(store=linked_shift.store, is_superseded=False) &
+                    (
+                        Q(register_shift=linked_shift) |
+                        Q(register_shift__isnull=True, created_at__gte=eff_open, created_at__lte=linked_shift.closed_at)
+                    ) &
+                    ~Q(status='cancelled') & ~Q(invoice_number__startswith='RET-') & Q(is_backdated=False)
+                )
+                if linked_shift.cashier_id:
+                    shift_sales = shift_sales.filter(cashier_id=linked_shift.cashier_id)
+
+                s_cash_pure = shift_sales.filter(payment_method__iexact='cash').aggregate(t=Sum('amount_paid'))['t'] or Decimal('0.00')
+                s_cash_split = shift_sales.filter(payment_method__iexact='split').aggregate(t=Sum('split_cash_amount'))['t'] or Decimal('0.00')
+                s_cash_partial = shift_sales.filter(payment_method__iexact='partial', initial_payment_method__iexact='cash').aggregate(t=Sum('amount_paid'))['t'] or Decimal('0.00')
+                s_settle_qs = OrderPaymentTransaction.objects.filter(
+                    store=linked_shift.store, order__is_superseded=False, payment_method='cash',
+                    created_at__gte=eff_open, created_at__lte=linked_shift.closed_at
+                ).exclude(notes__startswith='Initial')
+                if linked_shift.cashier_id:
+                    s_settle_qs = s_settle_qs.filter(collected_by_id=linked_shift.cashier_id)
+                s_settle = s_settle_qs.aggregate(t=Sum('amount'))['t'] or Decimal('0.00')
+
+                recalc_cash_sales = s_cash_pure + s_cash_split + s_cash_partial + s_settle
+                linked_shift.cash_sales_amount = recalc_cash_sales
+                new_expected = (linked_shift.opening_cash + recalc_cash_sales - (linked_shift.cash_payouts_amount or Decimal('0.00'))).quantize(Decimal('0.01'))
+                linked_shift.expected_cash = new_expected
+                if linked_shift.closing_cash_counted is not None:
+                    linked_shift.cash_difference = (linked_shift.closing_cash_counted - new_expected).quantize(Decimal('0.01'))
+                audit_line = f"[Admin Bill Edit {order.invoice_number} -> {new_inv} by {staff.name}: {reason[:60]}]"
+                linked_shift.closing_notes = f"{linked_shift.closing_notes}\n{audit_line}".strip() if linked_shift.closing_notes else audit_line
+                linked_shift.save(update_fields=['cash_sales_amount', 'expected_cash', 'cash_difference', 'closing_notes', 'updated_at'])
+
+            # Immutable Audit Log Entry linked to new_order
+            new_snapshot = _snapshot(new_order)
+            changes_summary = {}
+            for key in ('customer_phone', 'customer_name', 'payment_method', 'total_amount', 'discount_amount', 'tax_amount', 'amount_paid', 'balance_due'):
+                if str(prev_snapshot.get(key)) != str(new_snapshot.get(key)):
+                    changes_summary[key] = {'from': prev_snapshot.get(key), 'to': new_snapshot.get(key)}
+            if items_changed:
+                changes_summary['items_modified'] = True
+
+            SaleOrderEditLog.objects.create(
+                sale_order=new_order,
+                edited_by=staff,
+                edited_by_name=staff.name,
+                reason=reason,
+                changes_summary=changes_summary,
+                previous_snapshot=prev_snapshot,
+                new_snapshot=new_snapshot,
+            )
+
+        updated_new = SaleOrder.objects.prefetch_related('items', 'items__item', 'payments', 'edit_logs').select_related('store', 'customer', 'cashier', 'superseded_by').get(pk=new_order.pk)
+        return Response(
+            SaleOrderSerializer(updated_new, context={'request': request}).data,
+            status=status.HTTP_200_OK
+        )
+
 
     @action(detail=False, methods=['get'], url_path='ledger-summary')
     def ledger_summary(self, request):
@@ -3920,7 +4454,7 @@ class SaleOrderViewSet(viewsets.ModelViewSet):
                  cashier_names (distinct list).
         """
         from django.db.models import Count, Sum, Case, When, F, IntegerField as DjIntField, DecimalField as DjDecField
-        qs = self.get_queryset()  # applies all filter params from query string
+        qs = self.get_queryset().filter(is_superseded=False)  # exclude historical superseded rows from KPI totals
 
         return_q = (Q(invoice_number__startswith='RET-') | Q(status='refunded') | ~Q(return_reference='')) & ~Q(is_exchange=True) & ~Q(invoice_number__startswith='EXC-')
 
@@ -4161,7 +4695,7 @@ class SaleOrderViewSet(viewsets.ModelViewSet):
         store_list = request.query_params.getlist('store') or request.query_params.getlist('stores')
         target_store_ids = parse_store_filter_ids(store_param, store_list)
 
-        qs = SaleOrder.objects.filter(balance_due__gt=Decimal('0.00'), is_fully_paid=False).exclude(status='cancelled')
+        qs = SaleOrder.objects.filter(balance_due__gt=Decimal('0.00'), is_fully_paid=False, is_superseded=False).exclude(status='cancelled')
         if target_store_ids is not None:
             qs = qs.filter(store_id__in=target_store_ids)
 

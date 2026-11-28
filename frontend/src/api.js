@@ -1525,6 +1525,23 @@ export async function recordOrderDuePayment(orderId, paymentData) {
   return data;
 }
 
+/**
+ * Admin / Owner ONLY: edit past sale order (items, payment mode, customer, discount, tax, notes)
+ * atomically across inventory, customer balances, shifts, and accounting ledgers.
+ */
+export async function editPastBill(orderId, payload) {
+  const res = await fetch(`${API_BASE}/sales/${orderId}/edit-bill/`, {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || data.detail || 'Failed to edit past bill');
+  }
+  return data;
+}
+
 export async function getDuesSummary(params = {}) {
   const query = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {
@@ -3333,6 +3350,99 @@ export async function fetchEmployeeTaskStats(params = {}) {
 // Deprecated stubs to satisfy cached browser bundles and avoid HMR SyntaxError
 export async function submitPasswordResetRequest() { return {}; }
 export async function getMyPasswordResetRequests() { return []; }
+
+// ============================================================================
+// PHASE 3: EMPLOYEE SUPPORT TICKETS & RESOLUTION ENGINE API
+// ============================================================================
+
+/**
+ * Fetch tickets. For regular staff, returns their own raised tickets.
+ * For owners/managers/admins, returns store/org tickets with optional filters.
+ */
+export async function fetchSupportTickets(params = {}) {
+  const query = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '') query.append(k, v);
+  });
+  const queryString = query.toString() ? `?${query.toString()}` : '';
+  const res = await fetch(`${STAFF_API}/tickets/${queryString}`, {
+    headers: getAuthHeaders(),
+  });
+  const data = await res.json().catch(() => []);
+  if (!res.ok) throw new Error(data.detail || 'Failed to fetch tickets.');
+  return Array.isArray(data) ? data : (data.results || []);
+}
+
+/** Get live ticket badge counts and summary */
+export async function fetchSupportTicketSummary() {
+  const res = await fetch(`${STAFF_API}/tickets/summary/`, {
+    headers: getAuthHeaders(),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Failed to fetch ticket summary.');
+  return data;
+}
+
+/** Regular staff: create a new support ticket */
+export async function createSupportTicket(ticketData) {
+  const res = await fetch(`${STAFF_API}/tickets/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(ticketData),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Failed to create ticket.');
+  return data;
+}
+
+/** Reviewer: approve ticket (moves status to on-going) */
+export async function approveSupportTicket(ticketId, note = '') {
+  const res = await fetch(`${STAFF_API}/tickets/${ticketId}/approve/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ note }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Failed to approve ticket.');
+  return data;
+}
+
+/** Reviewer: reject ticket (requires non-empty note) */
+export async function rejectSupportTicket(ticketId, note) {
+  const res = await fetch(`${STAFF_API}/tickets/${ticketId}/reject/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ note }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Failed to reject ticket.');
+  return data;
+}
+
+/** Reviewer: resolve ticket (requires resolution note) */
+export async function resolveSupportTicket(ticketId, note) {
+  const res = await fetch(`${STAFF_API}/tickets/${ticketId}/resolve/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ note }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Failed to resolve ticket.');
+  return data;
+}
+
+/** Reviewer: append progress note to ongoing ticket */
+export async function addSupportTicketNote(ticketId, note) {
+  const res = await fetch(`${STAFF_API}/tickets/${ticketId}/add-note/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ note }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Failed to add ticket note.');
+  return data;
+}
+
 export async function getAllPasswordResetRequests() { return []; }
 export async function resolvePasswordResetRequest() { return {}; }
 

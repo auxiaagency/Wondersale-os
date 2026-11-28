@@ -11,7 +11,8 @@ from .models import (
     HRSetting, AttendanceAuditLog,
     SalaryStructure, PayrollRun, SalaryStatement, SalaryLine,
     PayrollAdjustment, EmployeeLedgerEntry, FinanceEvent,
-    StaffPasswordResetRequest, EmployeeTask
+    StaffPasswordResetRequest, EmployeeTask,
+    SupportTicket, SupportTicketLog
 )
 
 
@@ -158,6 +159,7 @@ class StaffMemberSerializer(serializers.ModelSerializer):
         help_text="Date the staff member officially joined the organization."
     )
     is_owner = serializers.BooleanField(read_only=True)
+    is_ticket_reviewer = serializers.SerializerMethodField()
     is_head_cashier = serializers.BooleanField(read_only=True)
     cashier_role = serializers.CharField(read_only=True)
     effective_inventory_scope = serializers.CharField(read_only=True)
@@ -187,6 +189,7 @@ class StaffMemberSerializer(serializers.ModelSerializer):
             'is_section_restricted',
             'is_active',
             'is_owner',
+            'is_ticket_reviewer',
             'is_head_cashier',
             'cashier_role',
             'session_token',
@@ -210,6 +213,10 @@ class StaffMemberSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+
+    def get_is_ticket_reviewer(self, obj):
+        from .permissions import is_ticket_reviewer
+        return is_ticket_reviewer(obj)
 
     def validate_phone(self, value):
         if not value or not str(value).strip():
@@ -549,6 +556,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
             except Exception:
                 pass
         return super().update(instance, validated_data)
+
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
@@ -1250,5 +1258,100 @@ class EmployeeTaskSerializer(serializers.ModelSerializer):
             except Exception:
                 pass
         return super().update(instance, validated_data)
+
+
+class SupportTicketLogSerializer(serializers.ModelSerializer):
+    actor_name = serializers.CharField(source='actor.name', read_only=True, default='System')
+    actor_staff_id = serializers.CharField(source='actor.staff_id', read_only=True, default='')
+    actor_role = serializers.CharField(source='actor.role.name', read_only=True, default='')
+
+    class Meta:
+        model = SupportTicketLog
+        fields = [
+            'id',
+            'ticket',
+            'actor',
+            'actor_name',
+            'actor_staff_id',
+            'actor_role',
+            'action',
+            'from_status',
+            'to_status',
+            'note',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
+class SupportTicketSerializer(serializers.ModelSerializer):
+    raised_by_name = serializers.CharField(source='raised_by.name', read_only=True)
+    raised_by_staff_id = serializers.CharField(source='raised_by.staff_id', read_only=True)
+    raised_by_role = serializers.CharField(source='raised_by.role.name', read_only=True)
+    store_name = serializers.CharField(source='store.name', read_only=True, allow_null=True)
+    section_name = serializers.CharField(source='section.name', read_only=True, allow_null=True)
+    reviewed_by_name = serializers.CharField(source='reviewed_by.name', read_only=True, allow_null=True)
+    resolved_by_name = serializers.CharField(source='resolved_by.name', read_only=True, allow_null=True)
+    nature_display = serializers.CharField(source='get_nature_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    logs = SupportTicketLogSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SupportTicket
+        fields = [
+            'id',
+            'ticket_number',
+            'raised_by',
+            'raised_by_name',
+            'raised_by_staff_id',
+            'raised_by_role',
+            'store',
+            'store_name',
+            'section',
+            'section_name',
+            'nature',
+            'nature_display',
+            'issue_type',
+            'subject',
+            'description',
+            'priority',
+            'status',
+            'status_display',
+            'reviewed_by',
+            'reviewed_by_name',
+            'reviewed_at',
+            'review_note',
+            'resolved_by',
+            'resolved_by_name',
+            'resolved_at',
+            'resolution_note',
+            'logs',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'ticket_number',
+            'raised_by',
+            'raised_by_name',
+            'raised_by_staff_id',
+            'raised_by_role',
+            'store_name',
+            'section_name',
+            'nature_display',
+            'status',
+            'status_display',
+            'reviewed_by',
+            'reviewed_by_name',
+            'reviewed_at',
+            'review_note',
+            'resolved_by',
+            'resolved_by_name',
+            'resolved_at',
+            'resolution_note',
+            'logs',
+            'created_at',
+            'updated_at',
+        ]
+
 
 

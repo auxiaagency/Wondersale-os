@@ -20,7 +20,7 @@ from .models import (
     HRSetting, AttendanceAuditLog,
     SalaryStructure, PayrollRun, SalaryStatement, SalaryLine,
     PayrollAdjustment, EmployeeLedgerEntry, FinanceEvent,
-    EmployeeTask
+    EmployeeTask, SupportTicket, SupportTicketLog
 )
 from .serializers import (
     StaffRoleSerializer, StaffMemberSerializer, StaffLoginSerializer,
@@ -32,7 +32,8 @@ from .serializers import (
     HRSettingSerializer, AttendanceAuditLogSerializer,
     SalaryStructureSerializer, SalaryLineSerializer, SalaryStatementSerializer,
     PayrollRunSerializer, PayrollAdjustmentSerializer, EmployeeLedgerEntrySerializer,
-    FinanceEventSerializer, EmployeeTaskSerializer
+    FinanceEventSerializer, EmployeeTaskSerializer,
+    SupportTicketSerializer, SupportTicketLogSerializer
 )
 from .services.payroll import (
     calculate_employee_salary, generate_draft_payroll,
@@ -2258,5 +2259,301 @@ class EmployeeTaskViewSet(viewsets.ModelViewSet):
             'revision_needed': revision_needed,
             'on_time_percentage': on_time_percentage,
         })
+
+
+class SupportTicketViewSet(viewsets.ModelViewSet):
+    """
+    Phase 3: Support Ticket Creation & Resolution Engine.
+    - Regular staff (cashiers, inventory associates) create support tickets (e.g. past bill edits, hardware issues).
+    - Reviewers (Owners, Managers, Admins) inspect raised tickets, approve (moving to on-going), reject (with note),
+      and resolve (with final resolution note).
+    - Immutable audit logs record all actions and status transitions.
+    """
+    serializer_class = SupportTicketSerializer
+    authentication_classes = []
+
+    def _get_staff(self, request):
+        from .services.auth import get_current_staff
+        return get_current_staff(request)
+
+    def get_queryset(self):
+        staff = self._get_staff(self.request)
+        if not staff:
+            return SupportTicket.objects.none()
+
+        from .permissions import is_ticket_reviewer
+        is_reviewer = is_ticket_reviewer(staff)
+
+        qs = SupportTicket.objects.select_related(
+            'raised_by', 'raised_by__role', 'store', 'section', 'reviewed_by', 'resolved_by'
+        ).prefetch_related('logs', 'logs__actor', 'logs__actor__role')
+
+        if not is_reviewer:
+            # Regular staff: strictly their own raised tickets
+            qs = qs.filter(raised_by=staff)
+        else:
+            # Reviewer (Owner, Manager, Admin): see store/org tickets
+            store_id = self.request.query_params.get('store')
+            if store_id:
+                qs = qs.filter(store_id=store_id)
+            elif staff.store_id and not staff.is_owner:
+                qs = qs.filter(store_id=staff.store_id)
+
+            raised_by = self.request.query_params.get('raised_by')
+            if raised_by:
+                qs = qs.filter(raised_by_id=raised_by)
+
+        # Filters
+        status_param = self.request.query_params.get('status')
+        if status_param:
+            qs = qs.filter(status=status_param)
+
+        nature_param = self.request.query_params.get('nature')
+        if nature_param:
+            qs = qs.filter(nature=nature_param)
+
+        search_param = self.request.query_params.get('search')
+        if search_param:
+            from django.db.models import Q
+            s = search_param.strip()
+            qs = qs.filter(
+                Q(ticket_number__icontains=s) |
+                Q(subject__icontains=s) |
+                Q(description__icontains=s) |
+                Q(issue_type__icontains=s) |
+                Q(raised_by__name__icontains=s)
+            )
+
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        staff = self._get_staff(request)
+        if not staff:
+            return Response({'detail': 'Not authenticated.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        from .permissions import is_ticket_reviewer
+        if is_ticket_reviewer(staff):
+            return Response(
+                {'detail': 'Manager, Owner, and Admin accounts review tickets and cannot create them.'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        nature = data.get('nature', SupportTicket.NATURE_OTHER)
+        issue_type = data.get('issue_type', '').strip()
+        description = data.get('description', '').strip()
+        subject = data.get('subject', '').strip()
+        priority = data.get('priority', SupportTicket.PRIORITY_NORMAL)
+
+        if not description:
+            return Response({'detail': 'A description of the issue is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not issue_type:
+            return Response({'detail': 'An issue type / category is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        from django.db import transaction
+        with transaction.atomic():
+            ticket_number = SupportTicket.generate_ticket_number()
+            ticket = SupportTicket.objects.create(
+                ticket_number=ticket_number,
+                raised_by=staff,
+                store_id=data.get('store') or staff.store_id,
+                section_id=data.get('section') or staff.section_id,
+                nature=nature,
+                issue_type=issue_type,
+                subject=subject or f"{issue_type} - {description[:40]}",
+                description=description,
+                priority=priority,
+                status=SupportTicket.STATUS_PENDING,
+            )
+
+            # Initial audit log
+            SupportTicketLog.objects.create(
+                ticket=ticket,
+                actor=staff,
+                action=SupportTicketLog.ACTION_CREATED,
+                from_status='',
+                to_status=SupportTicket.STATUS_PENDING,
+                note='Ticket created from Employee Hub.'
+            )
+
+        serializer = self.get_serializer(ticket, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='approve')
+    def approve_action(self, request, pk=None):
+        staff = self._get_staff(request)
+        if not staff:
+            return Response({'detail': 'Not authenticated.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        from .permissions import is_ticket_reviewer
+        if not is_ticket_reviewer(staff):
+            return Response({'detail': 'Only Managers, Owners, or Admins can approve tickets.'}, status=status.HTTP_403_FORBIDDEN)
+
+        note = (request.data.get('note') or '').strip()
+
+        from django.db import transaction
+        with transaction.atomic():
+            ticket = SupportTicket.objects.select_for_update().get(pk=pk)
+            if ticket.status != SupportTicket.STATUS_PENDING:
+                return Response(
+                    {'detail': f'Cannot approve ticket in status "{ticket.get_status_display()}". Must be Pending Review.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            ticket.status = SupportTicket.STATUS_ONGOING
+            ticket.reviewed_by = staff
+            ticket.reviewed_at = timezone.now()
+            ticket.review_note = note
+            ticket.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'review_note', 'updated_at'])
+
+            SupportTicketLog.objects.create(
+                ticket=ticket,
+                actor=staff,
+                action=SupportTicketLog.ACTION_APPROVED,
+                from_status=SupportTicket.STATUS_PENDING,
+                to_status=SupportTicket.STATUS_ONGOING,
+                note=note or 'Ticket approved and set to on-going status.'
+            )
+
+        serializer = self.get_serializer(ticket, context={'request': request})
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['post'], url_path='reject')
+    def reject_action(self, request, pk=None):
+        staff = self._get_staff(request)
+        if not staff:
+            return Response({'detail': 'Not authenticated.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        from .permissions import is_ticket_reviewer
+        if not is_ticket_reviewer(staff):
+            return Response({'detail': 'Only Managers, Owners, or Admins can reject tickets.'}, status=status.HTTP_403_FORBIDDEN)
+
+        note = (request.data.get('note') or '').strip()
+        if not note:
+            return Response({'detail': 'A rejection note explaining the reason is mandatory.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        from django.db import transaction
+        with transaction.atomic():
+            ticket = SupportTicket.objects.select_for_update().get(pk=pk)
+            if ticket.status != SupportTicket.STATUS_PENDING:
+                return Response(
+                    {'detail': f'Cannot reject ticket in status "{ticket.get_status_display()}". Must be Pending Review.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            ticket.status = SupportTicket.STATUS_REJECTED
+            ticket.reviewed_by = staff
+            ticket.reviewed_at = timezone.now()
+            ticket.review_note = note
+            ticket.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'review_note', 'updated_at'])
+
+            SupportTicketLog.objects.create(
+                ticket=ticket,
+                actor=staff,
+                action=SupportTicketLog.ACTION_REJECTED,
+                from_status=SupportTicket.STATUS_PENDING,
+                to_status=SupportTicket.STATUS_REJECTED,
+                note=note
+            )
+
+        serializer = self.get_serializer(ticket, context={'request': request})
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['post'], url_path='resolve')
+    def resolve_action(self, request, pk=None):
+        staff = self._get_staff(request)
+        if not staff:
+            return Response({'detail': 'Not authenticated.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        from .permissions import is_ticket_reviewer
+        if not is_ticket_reviewer(staff):
+            return Response({'detail': 'Only Managers, Owners, or Admins can resolve tickets.'}, status=status.HTTP_403_FORBIDDEN)
+
+        note = (request.data.get('note') or '').strip()
+        if not note:
+            return Response({'detail': 'A resolution note detailing how the issue was fixed is mandatory.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        from django.db import transaction
+        with transaction.atomic():
+            ticket = SupportTicket.objects.select_for_update().get(pk=pk)
+            if ticket.status != SupportTicket.STATUS_ONGOING:
+                return Response(
+                    {'detail': f'Cannot resolve ticket in status "{ticket.get_status_display()}". Must be On-going.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            ticket.status = SupportTicket.STATUS_RESOLVED
+            ticket.resolved_by = staff
+            ticket.resolved_at = timezone.now()
+            ticket.resolution_note = note
+            ticket.save(update_fields=['status', 'resolved_by', 'resolved_at', 'resolution_note', 'updated_at'])
+
+            SupportTicketLog.objects.create(
+                ticket=ticket,
+                actor=staff,
+                action=SupportTicketLog.ACTION_RESOLVED,
+                from_status=SupportTicket.STATUS_ONGOING,
+                to_status=SupportTicket.STATUS_RESOLVED,
+                note=note
+            )
+
+        serializer = self.get_serializer(ticket, context={'request': request})
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['post'], url_path='add-note')
+    def add_note_action(self, request, pk=None):
+        staff = self._get_staff(request)
+        if not staff:
+            return Response({'detail': 'Not authenticated.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        from .permissions import is_ticket_reviewer
+        if not is_ticket_reviewer(staff):
+            return Response({'detail': 'Only Managers, Owners, or Admins can log progress notes.'}, status=status.HTTP_403_FORBIDDEN)
+
+        note = (request.data.get('note') or '').strip()
+        if not note:
+            return Response({'detail': 'Note content cannot be empty.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        ticket = self.get_object()
+        SupportTicketLog.objects.create(
+            ticket=ticket,
+            actor=staff,
+            action=SupportTicketLog.ACTION_NOTE_ADDED,
+            from_status=ticket.status,
+            to_status=ticket.status,
+            note=note
+        )
+
+        serializer = self.get_serializer(ticket, context={'request': request})
+        return Response(serializer.data)
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary_action(self, request):
+        staff = self._get_staff(request)
+        if not staff:
+            return Response({'detail': 'Not authenticated.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        qs = self.get_queryset()
+        pending = qs.filter(status=SupportTicket.STATUS_PENDING).count()
+        ongoing = qs.filter(status=SupportTicket.STATUS_ONGOING).count()
+        resolved = qs.filter(status=SupportTicket.STATUS_RESOLVED).count()
+        rejected = qs.filter(status=SupportTicket.STATUS_REJECTED).count()
+
+        from .permissions import is_ticket_reviewer
+        is_reviewer = is_ticket_reviewer(staff)
+
+        # For reviewer, actionable is pending; for employee, active is pending + ongoing
+        badge_count = pending if is_reviewer else (pending + ongoing)
+
+        return Response({
+            'pending': pending,
+            'ongoing': ongoing,
+            'resolved': resolved,
+            'rejected': rejected,
+            'total': pending + ongoing + resolved + rejected,
+            'badge_count': badge_count,
+            'is_reviewer': is_reviewer,
+        })
+
 
 

@@ -41,8 +41,11 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Loader2,
+  Edit3,
+  History,
 } from 'lucide-react';
 import { getSaleOrders, getSaleOrdersPage, getSaleOrdersLedgerSummary, recordOrderDuePayment, fetchCategories, fetchSuppliers, fetchSections } from '../api';
+import EditPastBillModal from './EditPastBillModal';
 import { formatIndianCurrencyCompact } from './GlowCurveChart';
 import TimelineRangeSelector from './TimelineRangeSelector';
 import {
@@ -77,6 +80,24 @@ export default function SalesInvoicesLedgerView({
   minDate = '2026-09-04',
 }) {
   const showBranchColumn = isCombined || activeStoreId === 'all' || activeStoreId.includes(',') || (stores && stores.length > 1);
+
+  // Admin / Owner check for past bill editing
+  const isBillAdmin = useMemo(() => {
+    if (!currentUser) return false;
+    if (currentUser.is_owner || currentUser.role_details?.is_owner || currentUser.role_details?.is_admin) return true;
+    const rName = (currentUser.role_details?.name || currentUser.role || '').toLowerCase();
+    return ['owner', 'admin', 'administrator'].some((kw) => rName.includes(kw));
+  }, [currentUser]);
+
+  const [openActionMenuId, setOpenActionMenuId] = useState(null);
+  const [editingBillOrder, setEditingBillOrder] = useState(null);
+
+  useEffect(() => {
+    if (!openActionMenuId) return;
+    const closeMenu = () => setOpenActionMenuId(null);
+    window.addEventListener('click', closeMenu);
+    return () => window.removeEventListener('click', closeMenu);
+  }, [openActionMenuId]);
   // Server-side paginated rows for the table
   const [orders, setOrders] = useState([]);
   // Total matching count (from backend pagination metadata)
@@ -2105,7 +2126,7 @@ export default function SalesInvoicesLedgerView({
                     {sortBy === 'amount_desc' ? <ChevronDown size={13} /> : sortBy === 'amount_asc' ? <ChevronDown size={13} style={{ transform: 'rotate(180deg)' }} /> : <ArrowUpDown size={12} style={{ opacity: 0.4 }} />}
                   </div>
                 </th>
-                <th style={{ padding: '12px 14px', textAlign: 'center', width: '120px', minWidth: '120px' }}>Action</th>
+                <th style={{ padding: '12px 14px', textAlign: 'center', width: '138px', minWidth: '138px' }}>Action</th>
               </tr>
             </thead>
             <tbody>
@@ -2165,6 +2186,7 @@ export default function SalesInvoicesLedgerView({
                   return (
                     <tr
                       key={o.id}
+                      className={o.is_edited_bill ? 'edited-bill-row' : undefined}
                       onClick={() => {
                         if (!dragStartRef.current.hasDragged) {
                           setSelectedReceiptOrder(o);
@@ -2175,8 +2197,8 @@ export default function SalesInvoicesLedgerView({
                         cursor: 'pointer',
                         transition: 'background-color 0.15s ease',
                       }}
-                      onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--bg-surface-hover, rgba(0, 0, 0, 0.03))')}
-                      onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+                      onMouseEnter={!o.is_edited_bill ? (e) => (e.currentTarget.style.backgroundColor = 'var(--bg-surface-hover, rgba(0, 0, 0, 0.03))') : undefined}
+                      onMouseLeave={!o.is_edited_bill ? (e) => (e.currentTarget.style.backgroundColor = 'transparent') : undefined}
                     >
                       {/* Invoice # */}
                       <td style={{ padding: '12px 14px' }}>
@@ -2185,7 +2207,7 @@ export default function SalesInvoicesLedgerView({
                             style={{
                               fontFamily: 'monospace',
                               fontWeight: 800,
-                              color: isReturn ? '#DC2626' : '#0284C7',
+                              color: o.is_edited_bill ? '#4F46E5' : (isReturn ? '#DC2626' : '#0284C7'),
                               fontSize: '0.86rem',
                             }}
                           >
@@ -2207,6 +2229,12 @@ export default function SalesInvoicesLedgerView({
                             {copiedInvoice === o.invoice_number ? <Check size={12} /> : <Copy size={12} />}
                           </button>
                         </div>
+                        {o.is_edited_bill && (
+                          <div className="edited-bill-badge" title={`Amended version created from ${o.edited_from_invoice || 'earlier bill'}`}>
+                            <Edit3 size={10} />
+                            <span>EDITED BILL · From {o.edited_from_invoice || 'Original'}</span>
+                          </div>
+                        )}
                       </td>
 
                       {/* Date & Time */}
@@ -2423,36 +2451,200 @@ export default function SalesInvoicesLedgerView({
                         ) : null}
                       </td>
 
-                      {/* Row Action (Collect Due if pending balance) */}
-                      <td style={{ padding: '12px 14px', textAlign: 'center', width: '120px', minWidth: '120px' }}>
-                        {parseFloat(o.balance_due || 0) > 0 ? (
-                          <button
-                            type="button"
-                            onClick={(e) => handleOpenDueSettle(o, e)}
-                            title={`Collect remaining due of ₹${parseFloat(o.balance_due).toFixed(2)}`}
-                            style={{
-                              padding: '5px 10px',
-                              fontSize: '0.74rem',
-                              fontWeight: 700,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              gap: '5px',
-                              background: 'rgba(236, 72, 153, 0.15)',
-                              border: '1px solid rgba(236, 72, 153, 0.4)',
-                              color: '#DB2777',
-                              borderRadius: '6px',
-                              cursor: 'pointer',
-                              whiteSpace: 'nowrap',
-                              flexShrink: 0,
-                            }}
-                          >
-                            <Wallet size={12} />
-                            <span>Collect Due</span>
-                          </button>
-                        ) : (
-                          <span style={{ color: 'var(--text-muted, #475569)', fontSize: '0.75rem' }}>—</span>
-                        )}
+                      {/* Row Action (Collect Due, Edit Past Bill, or Actions Dropdown when > 1 action) */}
+                      <td
+                        style={{ padding: '12px 14px', textAlign: 'center', width: '138px', minWidth: '138px', position: 'relative' }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {(() => {
+                          const isSuperseded = Boolean(o.is_superseded);
+                          const hasDue = !isSuperseded && parseFloat(o.balance_due || 0) > 0;
+                          const canAdminEdit =
+                            !isSuperseded &&
+                            isBillAdmin &&
+                            !isReturn &&
+                            o.status !== 'refunded' &&
+                            o.status !== 'cancelled' &&
+                            !o.return_reference;
+                          const availableActionsCount = (hasDue ? 1 : 0) + (canAdminEdit ? 1 : 0);
+
+                          if (isSuperseded) {
+                            return (
+                              <span
+                                title={`Already edited into ${o.superseded_by_invoice || 'a newer entry'}`}
+                                style={{ color: 'var(--text-muted, #475569)', fontSize: '0.75rem' }}
+                              >
+                                —
+                              </span>
+                            );
+                          }
+
+                          if (availableActionsCount === 0) {
+                            return <span style={{ color: 'var(--text-muted, #475569)', fontSize: '0.75rem' }}>—</span>;
+                          }
+
+                          // Case 1: Only 1 action possible -> show direct button
+                          if (availableActionsCount === 1) {
+                            if (hasDue) {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleOpenDueSettle(o, e)}
+                                  title={`Collect remaining due of ₹${parseFloat(o.balance_due).toFixed(2)}`}
+                                  style={{
+                                    padding: '5px 10px',
+                                    fontSize: '0.74rem',
+                                    fontWeight: 700,
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    gap: '5px',
+                                    background: 'rgba(236, 72, 153, 0.15)',
+                                    border: '1px solid rgba(236, 72, 153, 0.4)',
+                                    color: '#DB2777',
+                                    borderRadius: '6px',
+                                    cursor: 'pointer',
+                                    whiteSpace: 'nowrap',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <Wallet size={12} />
+                                  <span>Collect Due</span>
+                                </button>
+                              );
+                            }
+
+                            return (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingBillOrder(o);
+                                }}
+                                title="Edit Past Bill (Admin Only)"
+                                style={{
+                                  padding: '5px 10px',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 700,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: '5px',
+                                  background: 'rgba(59, 130, 246, 0.12)',
+                                  border: '1px solid rgba(59, 130, 246, 0.35)',
+                                  color: '#2563EB',
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                  whiteSpace: 'nowrap',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <Edit3 size={12} />
+                                <span>Edit Bill</span>
+                              </button>
+                            );
+                          }
+
+                          // Case 2: > 1 action possible (e.g. Collect Due + Edit Past Bill) -> dropdown menu
+                          const isMenuOpen = openActionMenuId === o.id;
+                          return (
+                            <div style={{ position: 'relative', display: 'inline-block' }}>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenActionMenuId(isMenuOpen ? null : o.id);
+                                }}
+                                style={{
+                                  padding: '5px 10px',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 700,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: '5px',
+                                  background: 'rgba(236, 72, 153, 0.14)',
+                                  border: '1px solid rgba(236, 72, 153, 0.4)',
+                                  color: '#DB2777',
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title="Multiple actions available for this bill"
+                              >
+                                <span>Actions</span>
+                                <ChevronDown size={13} style={{ transform: isMenuOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }} />
+                              </button>
+
+                              {isMenuOpen && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  style={{
+                                    position: 'absolute',
+                                    right: 0,
+                                    top: 'calc(100% + 4px)',
+                                    minWidth: '175px',
+                                    background: 'var(--card-bg, #FFFFFF)',
+                                    border: '1px solid var(--border-color, #CBD5E1)',
+                                    borderRadius: '10px',
+                                    boxShadow: '0 10px 28px rgba(0,0,0,0.22)',
+                                    zIndex: 50,
+                                    overflow: 'hidden',
+                                    textAlign: 'left',
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      setOpenActionMenuId(null);
+                                      handleOpenDueSettle(o, e);
+                                    }}
+                                    style={{
+                                      width: '100%',
+                                      padding: '9px 12px',
+                                      background: 'transparent',
+                                      border: 'none',
+                                      borderBottom: '1px solid var(--border-color, #E2E8F0)',
+                                      color: '#DB2777',
+                                      fontSize: '0.78rem',
+                                      fontWeight: 700,
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: '8px',
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <Wallet size={14} />
+                                    <span>Collect Due (₹{parseFloat(o.balance_due).toFixed(0)})</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenActionMenuId(null);
+                                      setEditingBillOrder(o);
+                                    }}
+                                    style={{
+                                      width: '100%',
+                                      padding: '9px 12px',
+                                      background: 'transparent',
+                                      border: 'none',
+                                      color: '#2563EB',
+                                      fontSize: '0.78rem',
+                                      fontWeight: 700,
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: '8px',
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <Edit3 size={14} />
+                                    <span>Edit Past Bill</span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                     </tr>
                   );
@@ -3370,6 +3562,19 @@ export default function SalesInvoicesLedgerView({
             </form>
           </div>
         </div>
+      )}
+
+      {/* ── ADMIN PAST BILL EDITOR MODAL ──────────────────────────────── */}
+      {editingBillOrder && (
+        <EditPastBillModal
+          order={editingBillOrder}
+          onClose={() => setEditingBillOrder(null)}
+          onSaved={() => {
+            setLedgerPage(1);
+            loadOrders(1);
+            loadKpiSummary();
+          }}
+        />
       )}
     </div>
   );

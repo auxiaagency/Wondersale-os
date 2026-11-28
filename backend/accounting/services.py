@@ -93,7 +93,7 @@ def get_store_earliest_record_date(target_store_ids=None):
     min_store_date = min(store_dates) if store_dates else None
 
     # Earliest non-cancelled SaleOrder
-    so_qs = SaleOrder.objects.exclude(status='cancelled')
+    so_qs = SaleOrder.objects.filter(is_superseded=False).exclude(status='cancelled')
     if target_store_ids is not None:
         so_qs = so_qs.filter(store_id__in=target_store_ids)
     if min_store_date:
@@ -193,6 +193,7 @@ def get_monthly_financial_analysis(store_id=None, year=None, month=None, start_d
         created_at__gte=month_start,
         created_at__lte=month_end,
         created_at__date__gte=earliest_record_date,
+        is_superseded=False,
     ).exclude(status='cancelled')
     if target_store_ids is not None:
         base_orders_qs = base_orders_qs.filter(store_id__in=target_store_ids)
@@ -1594,6 +1595,7 @@ def get_monthly_financial_analysis(store_id=None, year=None, month=None, start_d
         created_at__gte=year_start,
         created_at__lte=year_end,
         created_at__date__gte=earliest_record_date,
+        is_superseded=False,
     ).exclude(status='cancelled')
     if target_store_ids is not None:
         year_base_orders = year_base_orders.filter(store_id__in=target_store_ids)

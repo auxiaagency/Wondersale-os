@@ -1633,6 +1633,40 @@ class SaleOrder(models.Model):
         help_text="Register shift during which this sale was processed. Null for legacy orders created before this field was added."
     )
 
+    # --- Immutable Past Bill Edit Versioning ---
+    is_edited_bill = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="True if this row is an amended/edited entry created from an earlier bill."
+    )
+    edited_from = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='edited_versions',
+        help_text="Reference to the previous bill version from which this edited entry was derived."
+    )
+    edited_from_invoice = models.CharField(
+        max_length=64,
+        blank=True,
+        default='',
+        help_text="Snapshot invoice number of the original bill edited."
+    )
+    is_superseded = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="True if a newer edited version exists. Superseded bills remain visible in logs at original timestamp/color but are excluded from active financial aggregations."
+    )
+    superseded_by = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='supersedes',
+        help_text="Reference to the newly created edited bill entry."
+    )
+
     class Meta:
         ordering = ['-created_at']
         verbose_name = 'Sale Order'
@@ -2097,5 +2131,39 @@ class DailyRegisterShift(models.Model):
 
             self.shift_number = candidate
         super().save(*args, **kwargs)
+
+
+class SaleOrderEditLog(models.Model):
+    """
+    Immutable audit log tracking any Admin/Owner modification to a past SaleOrder.
+    Records complete before/after snapshots, changed summary, actor, and edit reason.
+    """
+    sale_order = models.ForeignKey(
+        SaleOrder,
+        on_delete=models.CASCADE,
+        related_name='edit_logs'
+    )
+    edited_by = models.ForeignKey(
+        'staff.StaffMember',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='edited_sale_orders'
+    )
+    edited_by_name = models.CharField(max_length=255, blank=True, default='')
+    reason = models.TextField(help_text="Mandatory reason for editing this past bill (e.g., ticket ref or correction note).")
+    changes_summary = models.JSONField(default=dict, blank=True)
+    previous_snapshot = models.JSONField(default=dict, blank=True)
+    new_snapshot = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Sale Order Edit Log'
+        verbose_name_plural = 'Sale Order Edit Logs'
+
+    def __str__(self):
+        return f"Edit {self.sale_order.invoice_number} by {self.edited_by_name or 'Admin'} @ {self.created_at.strftime('%Y-%m-%d %H:%M')}"
+
 
 

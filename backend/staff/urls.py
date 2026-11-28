@@ -9,6 +9,8 @@ from .views import (
     StaffSyncViewSet,
     # Phase 1 & 2: Employee Portal & Tasks
     EmployeePortalView, OwnerStaffDirectoryView, EmployeeTaskViewSet,
+    # Phase 3: Support Tickets
+    SupportTicketViewSet,
 )
 
 router = DefaultRouter()
@@ -34,6 +36,9 @@ router.register(r'sync', StaffSyncViewSet, basename='staff-sync')
 
 # Phase 2: Tasks Engine
 router.register(r'tasks', EmployeeTaskViewSet, basename='staff-task')
+
+# Phase 3: Support Tickets
+router.register(r'tickets', SupportTicketViewSet, basename='staff-ticket')
 
 urlpatterns = [
     path('tap/', KioskTapView.as_view(), name='kiosk-tap'),

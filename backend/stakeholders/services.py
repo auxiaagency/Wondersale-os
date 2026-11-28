@@ -111,11 +111,12 @@ def calculate_period_financials(orders_qs, store_id=None, start_date=None, end_d
     computes net revenue (gross - refunds), net COGS (gross COGS - returned items COGS),
     gross margin, operating expenses (excluding customer refunds), and net distributable profit pool.
     """
-    sales_qs = orders_qs.exclude(status='cancelled').exclude(invoice_number__startswith='RET-')
+    sales_qs = orders_qs.filter(is_superseded=False).exclude(status='cancelled').exclude(invoice_number__startswith='RET-')
 
     # Find return vouchers in the same period and store
     returns_qs = SaleOrder.objects.filter(
-        invoice_number__startswith='RET-'
+        invoice_number__startswith='RET-',
+        is_superseded=False,
     ).exclude(status='cancelled')
     if store_id:
         returns_qs = returns_qs.filter(store_id=store_id)

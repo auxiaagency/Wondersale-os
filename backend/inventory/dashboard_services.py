@@ -91,7 +91,8 @@ def get_dashboard_analytics(store_id=None, start_date=None, end_date=None, year=
     # Base QuerySets
     orders_qs = SaleOrder.objects.filter(
         created_at__gte=period_start,
-        created_at__lte=period_end
+        created_at__lte=period_end,
+        is_superseded=False,
     )
     if store_obj:
         orders_qs = orders_qs.filter(store=store_obj)

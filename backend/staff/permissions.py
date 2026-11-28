@@ -74,3 +74,46 @@ class HasModulePermission(permissions.BasePermission):
         if not mod:
             return True
         return mod in allowed
+
+
+def is_ticket_reviewer(staff) -> bool:
+    """
+    Returns True strictly for Store Owners, Managers, and Admins.
+    These accounts can review, approve, reject, and resolve tickets,
+    while standard staff accounts (cashiers, inventory associates, etc.)
+    raise tickets.
+    """
+    if not staff or not staff.is_active:
+        return False
+    if getattr(staff, 'is_owner', False):
+        return True
+    role = getattr(staff, 'role', None)
+    if not role:
+        return False
+    if getattr(role, 'is_owner', False) or getattr(role, 'can_access_staff', False) or getattr(role, 'is_admin', False):
+        return True
+    role_name = (getattr(role, 'name', '') or '').strip().lower()
+    reviewer_keywords = {'owner', 'manager', 'admin', 'administrator'}
+    return any(kw in role_name for kw in reviewer_keywords)
+
+
+def is_bill_admin(staff) -> bool:
+    """
+    Returns True strictly for Admin and Owner accounts authorized to edit past bills.
+    Excludes regular Managers, Cashiers, and Inventory Associates unless explicitly
+    assigned Owner or Admin privileges.
+    """
+    if not staff or not staff.is_active:
+        return False
+    if getattr(staff, 'is_owner', False):
+        return True
+    role = getattr(staff, 'role', None)
+    if not role:
+        return False
+    if getattr(role, 'is_owner', False) or getattr(role, 'is_admin', False):
+        return True
+    role_name = (getattr(role, 'name', '') or '').strip().lower()
+    admin_keywords = {'owner', 'admin', 'administrator'}
+    return any(kw in role_name for kw in admin_keywords)
+
+

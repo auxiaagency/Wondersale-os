@@ -1665,3 +1665,234 @@ class EmployeeTask(models.Model):
     def __str__(self):
         return f"Task [{self.status}] {self.title} -> {self.assigned_to.name} (Deadline: {self.deadline.strftime('%Y-%m-%d %H:%M')})"
 
+
+# ============================================================================
+# PHASE 3: EMPLOYEE SUPPORT TICKETS & RESOLUTION ENGINE
+# ============================================================================
+
+
+class SupportTicket(models.Model):
+    """
+    Support & operational tickets raised by employees from the Employee Hub.
+    Audited and approved/rejected/resolved by Owner, Manager, or Admin accounts.
+    """
+    STATUS_PENDING = 'pending'
+    STATUS_ONGOING = 'ongoing'
+    STATUS_REJECTED = 'rejected'
+    STATUS_RESOLVED = 'resolved'
+    STATUS_CHOICES = [
+        (STATUS_PENDING, 'Pending Review'),
+        (STATUS_ONGOING, 'On-going'),
+        (STATUS_REJECTED, 'Rejected'),
+        (STATUS_RESOLVED, 'Resolved'),
+    ]
+
+    NATURE_PAST_BILL_EDIT = 'past_bill_edit'
+    NATURE_OPERATIONAL = 'operational'
+    NATURE_MAINTENANCE = 'maintenance'
+    NATURE_IT_POS = 'it_pos'
+    NATURE_INVENTORY = 'inventory'
+    NATURE_HR_PAYROLL = 'hr_payroll'
+    NATURE_SAFETY = 'safety'
+    NATURE_OTHER = 'other'
+    NATURE_CHOICES = [
+        (NATURE_PAST_BILL_EDIT, 'Past Bill Edit'),
+        (NATURE_OPERATIONAL, 'Operational Blocker'),
+        (NATURE_MAINTENANCE, 'Maintenance & Equipment'),
+        (NATURE_IT_POS, 'IT / POS & Hardware'),
+        (NATURE_INVENTORY, 'Inventory / Stock Discrepancy'),
+        (NATURE_HR_PAYROLL, 'HR / Payroll / Shift'),
+        (NATURE_SAFETY, 'Safety & Facility Hazard'),
+        (NATURE_OTHER, 'General Request / Other'),
+    ]
+
+    PRIORITY_LOW = 'low'
+    PRIORITY_NORMAL = 'normal'
+    PRIORITY_HIGH = 'high'
+    PRIORITY_URGENT = 'urgent'
+    PRIORITY_CHOICES = [
+        (PRIORITY_LOW, 'Low'),
+        (PRIORITY_NORMAL, 'Normal'),
+        (PRIORITY_HIGH, 'High'),
+        (PRIORITY_URGENT, 'Urgent'),
+    ]
+
+    ticket_number = models.CharField(
+        max_length=32,
+        unique=True,
+        db_index=True,
+        help_text="Human-readable unique identifier, e.g. TKT-202611-0001"
+    )
+    raised_by = models.ForeignKey(
+        StaffMember,
+        on_delete=models.CASCADE,
+        related_name='raised_tickets',
+        help_text="Employee who raised this ticket."
+    )
+    store = models.ForeignKey(
+        'inventory.Store',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='support_tickets',
+        help_text="Store location where the issue originated."
+    )
+    section = models.ForeignKey(
+        'inventory.Section',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='support_tickets',
+        help_text="Optional section department bound to this ticket."
+    )
+    nature = models.CharField(
+        max_length=50,
+        choices=NATURE_CHOICES,
+        default=NATURE_OTHER,
+        db_index=True,
+        help_text="Nature of the issue."
+    )
+    issue_type = models.CharField(
+        max_length=150,
+        help_text="Specific type of issue, e.g. 'Wrong Payment Mode', 'Hardware Malfunction'."
+    )
+    subject = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        help_text="Brief headline / summary of the ticket."
+    )
+    description = models.TextField(
+        help_text="Detailed description of the issue."
+    )
+    priority = models.CharField(
+        max_length=20,
+        choices=PRIORITY_CHOICES,
+        default=PRIORITY_NORMAL,
+        db_index=True
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default=STATUS_PENDING,
+        db_index=True
+    )
+
+    # Review step (Approval / Rejection)
+    reviewed_by = models.ForeignKey(
+        StaffMember,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_tickets',
+        help_text="Manager/Owner/Admin who approved or rejected the ticket."
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.TextField(
+        blank=True,
+        default='',
+        help_text="Note added by reviewer upon approving or rejecting."
+    )
+
+    # Final resolution step
+    resolved_by = models.ForeignKey(
+        StaffMember,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='resolved_tickets',
+        help_text="Manager/Owner/Admin who marked the ticket as resolved."
+    )
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolution_note = models.TextField(
+        blank=True,
+        default='',
+        help_text="Final resolution note entered when marking resolved."
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Support Ticket'
+        verbose_name_plural = 'Support Tickets'
+
+    def __str__(self):
+        return f"{self.ticket_number} [{self.status}] - {self.get_nature_display()} ({self.raised_by.name})"
+
+    @classmethod
+    def generate_ticket_number(cls) -> str:
+        """Generates sequential monthly ticket number, e.g. TKT-202611-0001"""
+        from django.utils import timezone
+        now = timezone.now()
+        prefix = f"TKT-{now.strftime('%Y%m')}-"
+        last_tkt = cls.objects.filter(ticket_number__startswith=prefix).order_by('-ticket_number').first()
+        if last_tkt and last_tkt.ticket_number:
+            try:
+                seq = int(last_tkt.ticket_number.split('-')[-1]) + 1
+            except (ValueError, IndexError):
+                seq = cls.objects.filter(ticket_number__startswith=prefix).count() + 1
+        else:
+            seq = 1
+        return f"{prefix}{seq:04d}"
+
+
+class SupportTicketLog(models.Model):
+    """
+    Immutable audit log for all transitions and notes on a SupportTicket.
+    """
+    ACTION_CREATED = 'created'
+    ACTION_APPROVED = 'approved'
+    ACTION_REJECTED = 'rejected'
+    ACTION_NOTE_ADDED = 'note_added'
+    ACTION_RESOLVED = 'resolved'
+    ACTION_CHOICES = [
+        (ACTION_CREATED, 'Ticket Created'),
+        (ACTION_APPROVED, 'Approved (Moved to On-going)'),
+        (ACTION_REJECTED, 'Rejected'),
+        (ACTION_NOTE_ADDED, 'Progress Note Added'),
+        (ACTION_RESOLVED, 'Resolved & Closed'),
+    ]
+
+    ticket = models.ForeignKey(
+        SupportTicket,
+        on_delete=models.CASCADE,
+        related_name='logs'
+    )
+    actor = models.ForeignKey(
+        StaffMember,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='ticket_logs',
+        help_text="Staff member who performed this action."
+    )
+    action = models.CharField(
+        max_length=30,
+        choices=ACTION_CHOICES
+    )
+    from_status = models.CharField(
+        max_length=20,
+        blank=True,
+        default=''
+    )
+    to_status = models.CharField(
+        max_length=20
+    )
+    note = models.TextField(
+        blank=True,
+        default=''
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['created_at']
+        verbose_name = 'Support Ticket Log'
+        verbose_name_plural = 'Support Ticket Logs'
+
+    def __str__(self):
+        actor_name = self.actor.name if self.actor else "System"
+        return f"{self.ticket.ticket_number} - {self.action} by {actor_name} at {self.created_at.strftime('%Y-%m-%d %H:%M')}"
+
+
