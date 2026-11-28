@@ -985,6 +985,52 @@ export default function ItemTable({
     return sortedItems.slice(start, start + pageSize);
   }, [serverPagination, sortedItems, safePage, pageSize]);
 
+  // Visible item IDs on the CURRENT PAGE ONLY (in exact top-to-bottom visual render order)
+  const visiblePageItemIds = useMemo(() => {
+    const ids = [];
+    paginatedItems.forEach((item) => {
+      ids.push(item.id);
+      if (item._isVariantGroupParent && expandedVariantGroups[item._variantGroupId]) {
+        const otherVariants = (item._groupItems || []).filter((sib) => sib.id !== item.id);
+        otherVariants.forEach((sib) => ids.push(sib.id));
+      }
+    });
+    return ids;
+  }, [paginatedItems, expandedVariantGroups]);
+
+  const selectAllCheckboxRef = useRef(null);
+  const lastCheckedIdRef = useRef(null);
+
+  // Reset Shift anchor and clear off-page selections when page changes or exiting Edit Mode
+  useEffect(() => {
+    lastCheckedIdRef.current = null;
+  }, [safePage, isEditMode]);
+
+  const allPageSelected = useMemo(() => {
+    return visiblePageItemIds.length > 0 && visiblePageItemIds.every((id) => selectedItemIds.includes(id));
+  }, [visiblePageItemIds, selectedItemIds]);
+
+  const somePageSelected = useMemo(() => {
+    return !allPageSelected && visiblePageItemIds.some((id) => selectedItemIds.includes(id));
+  }, [allPageSelected, visiblePageItemIds, selectedItemIds]);
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = somePageSelected;
+    }
+  }, [somePageSelected]);
+
+  // Select All strictly for current page items ONLY (never touches other pages)
+  const handleToggleSelectAllPage = () => {
+    const pageSet = new Set(visiblePageItemIds);
+    if (allPageSelected) {
+      setSelectedItemIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      setSelectedItemIds(visiblePageItemIds);
+    }
+    lastCheckedIdRef.current = null;
+  };
+
   const showFeedback = (msg) => {
     setFeedback(msg);
     setTimeout(() => setFeedback(''), 3500);
@@ -1061,6 +1107,29 @@ export default function ItemTable({
     setSelectedItemIds((prev) =>
       prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
     );
+  };
+
+  // Shift+Click range selection (only while holding Shift key) & normal toggle otherwise
+  const handleSelectItemWithShift = (id, e) => {
+    e?.stopPropagation();
+    const isShift = Boolean(e?.shiftKey);
+    const anchorId = lastCheckedIdRef.current;
+
+    if (isShift && anchorId !== null && anchorId !== id) {
+      const idxA = visiblePageItemIds.indexOf(anchorId);
+      const idxB = visiblePageItemIds.indexOf(id);
+      if (idxA !== -1 && idxB !== -1) {
+        const startIdx = Math.min(idxA, idxB);
+        const endIdx = Math.max(idxA, idxB);
+        const rangeIds = visiblePageItemIds.slice(startIdx, endIdx + 1);
+        setSelectedItemIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+        lastCheckedIdRef.current = id;
+        return;
+      }
+    }
+
+    toggleSelectItem(id);
+    lastCheckedIdRef.current = id;
   };
 
   // Bulk Delete
@@ -2747,9 +2816,21 @@ export default function ItemTable({
                   color: isEditMode ? 'var(--brand-primary)' : 'var(--text-muted)',
                 }}
               >
-                {/* Select Column Header when in Edit Mode (No Select All Checkbox) */}
+                {/* Select All Checkbox Header when in Edit Mode (Current Page Only) */}
                 {isEditMode && (
-                  <th className="inv-th-select" style={{ padding: '10px 8px', width: '32px', minWidth: '32px', textAlign: 'center' }}></th>
+                  <th
+                    className="inv-th-select"
+                    style={{ padding: '10px 8px', width: '32px', minWidth: '32px', textAlign: 'center' }}
+                    title={allPageSelected ? 'Deselect all items on this page' : `Select all ${visiblePageItemIds.length} items on this page only`}
+                  >
+                    <input
+                      ref={selectAllCheckboxRef}
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={handleToggleSelectAllPage}
+                      style={{ width: '15px', height: '15px', cursor: 'pointer', accentColor: 'var(--brand-primary)' }}
+                    />
+                  </th>
                 )}
                 <th className="inv-th-photo" style={{ padding: '10px 8px', width: '74px', minWidth: '74px', textAlign: 'center' }}>Photo</th>
                 <th className="inv-th-details" style={{ padding: '10px 10px', minWidth: '160px' }}>Product Details</th>
@@ -2852,8 +2933,10 @@ export default function ItemTable({
                             <input
                               type="checkbox"
                               checked={isSelected}
-                              onChange={() => toggleSelectItem(item.id)}
-                              style={{ width: '15px', height: '15px', cursor: 'pointer' }}
+                              onClick={(e) => handleSelectItemWithShift(item.id, e)}
+                              onChange={() => {}}
+                              style={{ width: '15px', height: '15px', cursor: 'pointer', accentColor: 'var(--brand-primary)' }}
+                              title="Click to select, or Shift+Click to select range"
                             />
                           </td>
                         )}
@@ -3950,8 +4033,10 @@ export default function ItemTable({
                                     <input
                                       type="checkbox"
                                       checked={sibSelected}
-                                      onChange={() => toggleSelectItem(sib.id)}
-                                      style={{ width: '13px', height: '13px', cursor: 'pointer' }}
+                                      onClick={(e) => handleSelectItemWithShift(sib.id, e)}
+                                      onChange={() => {}}
+                                      style={{ width: '13px', height: '13px', cursor: 'pointer', accentColor: 'var(--brand-primary)' }}
+                                      title="Click to select, or Shift+Click to select range"
                                     />
                                   </td>
                                 )}

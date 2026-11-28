@@ -1202,7 +1202,7 @@ class ItemViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='adjust-stock')
     def adjust_stock_action(self, request, pk=None):
-        """Perform a stock addition or deduction through the ledger."""
+        """Perform a stock addition or deduction through the ledger, with optional restock supplier/price sync."""
         item = self.get_object()
         serializer = StockAdjustmentSerializer(data=request.data, context={'request': request, 'item': item})
         serializer.is_valid(raise_exception=True)
@@ -1214,23 +1214,96 @@ class ItemViewSet(viewsets.ModelViewSet):
 
         staff = get_current_staff(request)
 
-        movement = adjust_stock(
-            item=item,
-            change=change,
-            reason=reason,
-            note=note,
-            performed_by=staff
-        )
+        with transaction.atomic():
+            movement = adjust_stock(
+                item=item,
+                change=change,
+                reason=reason,
+                note=note,
+                performed_by=staff
+            )
 
-        if item.has_variants and var_adjs:
-            for va in var_adjs:
-                v_id = va.get('variant_id') or va.get('id')
-                v_chg = int(va.get('change') or 0)
-                if v_id and v_chg != 0:
-                    v_obj = ItemVariant.objects.filter(id=v_id, item=item).first()
-                    if v_obj:
-                        v_obj.quantity = max(0, v_obj.quantity + v_chg)
-                        v_obj.save(update_fields=['quantity', 'updated_at'])
+            if item.has_variants and var_adjs:
+                for va in var_adjs:
+                    v_id = va.get('variant_id') or va.get('id')
+                    v_chg = int(va.get('change') or 0)
+                    if v_id and v_chg != 0:
+                        v_obj = ItemVariant.objects.filter(id=v_id, item=item).first()
+                        if v_obj:
+                            v_obj.quantity = max(0, v_obj.quantity + v_chg)
+                            v_obj.save(update_fields=['quantity', 'updated_at'])
+
+            # Optional price / supplier updates when restocking from Add Item form
+            update_fields = []
+            for num_field in ('cost_price', 'selling_price', 'mrp'):
+                raw_val = request.data.get(num_field)
+                if raw_val is not None and raw_val != '':
+                    try:
+                        setattr(item, num_field, Decimal(str(raw_val)).quantize(Decimal('0.01')))
+                        update_fields.append(num_field)
+                    except Exception:
+                        pass
+
+            supplier_id_param = request.data.get('supplier_id')
+            if supplier_id_param is not None and str(supplier_id_param).strip() != '':
+                try:
+                    sup_obj = Supplier.objects.filter(pk=int(supplier_id_param)).first()
+                    if sup_obj and item.supplier_id != sup_obj.id:
+                        item.supplier = sup_obj
+                        update_fields.append('supplier')
+                except Exception:
+                    pass
+
+            if update_fields:
+                update_fields.append('updated_at')
+                item.save(update_fields=update_fields)
+
+            # Optional SupplierOrder linkage on positive restock with batch_key
+            batch_key = (request.data.get('batch_key') or '').strip()
+            target_sup_id = supplier_id_param or item.supplier_id
+            if change > 0 and batch_key and target_sup_id:
+                try:
+                    sup_obj = Supplier.objects.filter(pk=int(target_sup_id)).first()
+                    if sup_obj:
+                        target_order = SupplierOrder.objects.filter(
+                            batch_key=batch_key,
+                            supplier_id=sup_obj.id,
+                            status='unpaid'
+                        ).first()
+                        line_cost = Decimal(str(item.cost_price or '0.00'))
+                        line_total = (line_cost * Decimal(str(change))).quantize(Decimal('0.01'))
+                        staff_name = staff.name if (staff and hasattr(staff, 'name')) else 'Admin'
+
+                        if not target_order:
+                            target_order = SupplierOrder.objects.create(
+                                supplier=sup_obj,
+                                store=item.store,
+                                title=f"Bulk Inventory Order ({timezone.now().strftime('%d %b %Y')})",
+                                total_amount=line_total,
+                                paid_amount=Decimal('0.00'),
+                                status='unpaid',
+                                delivery_status='pending',
+                                order_date=timezone.now().date(),
+                                batch_key=batch_key,
+                                recorded_by=staff if (staff and hasattr(staff, 'pk')) else None,
+                                recorded_by_name=staff_name,
+                            )
+                        else:
+                            target_order.total_amount = (target_order.total_amount + line_total).quantize(Decimal('0.01'))
+                            target_order.save(update_fields=['total_amount', 'status'])
+
+                        SupplierOrderItem.objects.create(
+                            order=target_order,
+                            item=item,
+                            item_name=item.name,
+                            item_uid=item.uid or '',
+                            quantity=int(change),
+                            cost_price=line_cost,
+                            line_total=line_total,
+                        )
+                except Exception as sup_err:
+                    import logging
+                    logging.getLogger(__name__).warning("Restock supplier order link error: %s", sup_err)
 
         item.refresh_from_db()
 

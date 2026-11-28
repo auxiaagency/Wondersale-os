@@ -32,7 +32,7 @@ import {
   Truck,
   Lock,
 } from 'lucide-react';
-import { createItem, bulkCreateItems, uploadItemImages, checkItemUidExists } from '../api';
+import { createItem, bulkCreateItems, uploadItemImages, checkItemUidExists, fetchItems, adjustStock } from '../api';
 import ItemImageModal from './ItemImageModal';
 import SubcategoryPickerPopover from './SubcategoryPickerPopover';
 import ImportCsvModal from './ImportCsvModal';
@@ -70,12 +70,14 @@ export function getItemErrors(item, allStagedItems = [], existingUidMap = {}) {
     errors.sellingPrice = 'Selling price must be a valid number (no letters or text)';
   }
 
-  // 4. Quantity (Mandatory for all staged items, non-negative whole number)
+  // 4. Quantity (Mandatory for all staged items, non-negative whole number; >= 1 for restocks)
   const qtyStr = item.initialQuantity !== undefined && item.initialQuantity !== null ? String(item.initialQuantity).trim() : '';
   if (!qtyStr) {
     errors.initialQuantity = 'Stock quantity is required';
   } else if (!/^\d+$/.test(qtyStr) || isNaN(parseInt(qtyStr, 10)) || parseInt(qtyStr, 10) < 0) {
     errors.initialQuantity = 'Stock quantity must be a non-negative whole number (no text or decimals)';
+  } else if (item.restock_item_id && parseInt(qtyStr, 10) < 1) {
+    errors.initialQuantity = 'Quantity to add must be at least 1';
   }
 
   // 5. MRP (Optional, valid positive number if present)
@@ -99,11 +101,11 @@ export function getItemErrors(item, allStagedItems = [], existingUidMap = {}) {
     }
   }
 
-  // 8. Custom UID Validation (Duplicate in queue or already exists in database)
+  // 8. Custom UID Validation (Duplicate in queue or already exists in database — bypassed for restock items)
   const uidVal = item.uid !== undefined && item.uid !== null ? String(item.uid).trim() : '';
-  if (uidVal !== '') {
+  if (uidVal !== '' && !item.restock_item_id) {
     const uidLower = uidVal.toLowerCase();
-    const duplicateInQueue = allStagedItems.filter((i) => i.id !== item.id && String(i.uid || '').trim().toLowerCase() === uidLower);
+    const duplicateInQueue = allStagedItems.filter((i) => !i.restock_item_id && i.id !== item.id && String(i.uid || '').trim().toLowerCase() === uidLower);
     if (duplicateInQueue.length > 0) {
       errors.uid = 'Duplicate custom UID in list';
     } else if (existingUidMap[uidLower]?.exists) {
@@ -282,6 +284,13 @@ export default function AddItemSection({
   // Colour / Design Variant state
   const [hasVariants, setHasVariants] = useState(false);
   const [variants, setVariants] = useState([]);
+
+  // Existing Product Suggestion / Restock Mode states
+  const [selectedExistingItem, setSelectedExistingItem] = useState(null);
+  const [nameSuggestions, setNameSuggestions] = useState([]);
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const nameWrapperRef = useRef(null);
 
   // Form Photo Modal state
   const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
@@ -501,6 +510,123 @@ export default function AddItemSection({
     };
   }, [customUid, stagedItems, existingUidMap, checkingUids]);
 
+  // Close existing-product suggestions dropdown on outside click
+  useEffect(() => {
+    const handleOutsideClick = (e) => {
+      if (nameWrapperRef.current && !nameWrapperRef.current.contains(e.target)) {
+        setShowSuggestions(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  // Debounced lookup of older catalog products matching Product Name
+  useEffect(() => {
+    const query = name.trim();
+    const targetStoreId = currentStoreObj?.id || effectiveStoreId;
+    if (selectedExistingItem || query.length < 2 || !targetStoreId) {
+      setNameSuggestions([]);
+      setLoadingSuggestions(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setLoadingSuggestions(true);
+      try {
+        const data = await fetchItems(
+          { search: query, store: targetStoreId, page_size: 8 },
+          { signal: controller.signal }
+        );
+        const list = Array.isArray(data?.results)
+          ? data.results
+          : Array.isArray(data)
+          ? data
+          : [];
+        setNameSuggestions(list);
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          console.warn('Product name suggestion lookup failed:', err);
+          setNameSuggestions([]);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingSuggestions(false);
+        }
+      }
+    }, 250);
+
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [name, selectedExistingItem, currentStoreObj?.id, effectiveStoreId]);
+
+  // Autofill form from an existing product suggestion and enter restock mode
+  const handleSelectSuggestion = (item) => {
+    if (!item) return;
+    setSelectedExistingItem(item);
+    setShowSuggestions(false);
+    setNameSuggestions([]);
+    setError('');
+    setFormFeedback('');
+
+    setName(item.name || '');
+    setCustomUid(item.uid || '');
+
+    const subIds = Array.isArray(item.subcategories)
+      ? item.subcategories.map((s) => (typeof s === 'object' ? s.id : s)).filter(Boolean)
+      : [];
+    setSelectedSubcatIds(subIds);
+    setSupplierId(item.supplier ? String(item.supplier) : '');
+    setHsnCodeId(item.hsn_code ? String(item.hsn_code) : '');
+    setSectionId(
+      isSectionRestricted && currentUser?.section
+        ? String(currentUser.section)
+        : (item.section ? String(item.section) : '')
+    );
+
+    setCostPrice(item.cost_price !== null && item.cost_price !== undefined ? String(item.cost_price) : '');
+    setSellingPrice(item.selling_price !== null && item.selling_price !== undefined ? String(item.selling_price) : '');
+    setMrp(item.mrp !== null && item.mrp !== undefined ? String(item.mrp) : '');
+    setInitialQuantity('1');
+
+    setLocationSection(item.location_section || '');
+    setExpiryDate(item.expiry_date || '');
+    setWeight(item.weight !== null && item.weight !== undefined ? String(item.weight) : '');
+    setLength(item.length !== null && item.length !== undefined ? String(item.length) : '');
+    setWidth(item.width !== null && item.width !== undefined ? String(item.width) : '');
+    setHeight(item.height !== null && item.height !== undefined ? String(item.height) : '');
+    setDescription(item.description || '');
+
+    // Show existing photos in preview without queueing them as duplicate uploads
+    setImageFiles([]);
+    const existingUrls =
+      Array.isArray(item.images) && item.images.length > 0
+        ? item.images.map((im) => im.image_url).filter(Boolean)
+        : item.primary_image_url
+        ? [item.primary_image_url]
+        : [];
+    setImagePreviews(existingUrls);
+
+    if (item.has_variants && Array.isArray(item.variants) && item.variants.length > 0) {
+      setHasVariants(true);
+      setVariants(
+        item.variants.map((v) => ({
+          id: v.id,
+          name: v.name,
+          quantity: 0,
+          existing_quantity: v.quantity ?? 0,
+          image_id: v.image_id || null,
+        }))
+      );
+    } else {
+      setHasVariants(false);
+      setVariants([]);
+    }
+  };
+
   // Barcode Scanner Listener for Custom UID input fields (Top form and Staged table)
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -658,6 +784,9 @@ export default function AddItemSection({
     setImagePreviews([]);
     setHasVariants(false);
     setVariants([]);
+    setSelectedExistingItem(null);
+    setNameSuggestions([]);
+    setShowSuggestions(false);
     setError('');
     setFormFeedback('');
     setSubcatSearch('');
@@ -677,7 +806,7 @@ export default function AddItemSection({
     if (!targetStoreId) {
       return 'Active store location could not be determined.';
     }
-    if (isManualUidEnabled && customUid.trim()) {
+    if (!selectedExistingItem && isManualUidEnabled && customUid.trim()) {
       const uidClean = customUid.trim();
       const existingInfo = existingUidMap[uidClean.toLowerCase()];
       if (existingInfo?.exists) {
@@ -692,6 +821,9 @@ export default function AddItemSection({
     }
     if (initialQuantity === '' || isNaN(initialQuantity) || parseInt(initialQuantity, 10) < 0) {
       return 'Stock Quantity is required and must be 0 or greater.';
+    }
+    if (selectedExistingItem && parseInt(initialQuantity, 10) < 1) {
+      return 'Please enter quantity to add (1 or more).';
     }
     if (hasVariants) {
       if (!variants || variants.length === 0) {
@@ -728,6 +860,49 @@ export default function AddItemSection({
     setLoading(true);
 
     try {
+      // Restock path: add entered quantity directly to selected existing product
+      if (selectedExistingItem) {
+        const qtyToAdd = parseInt(initialQuantity, 10) || 0;
+        const restockPayload = {
+          change: qtyToAdd,
+          reason: 'restock',
+          note: 'Restocked via Add Item lookup',
+          supplier_id: supplierId || null,
+          batch_key: batchKeyRef.current,
+          ...(costPrice !== '' ? { cost_price: parseFloat(costPrice) } : {}),
+          ...(sellingPrice !== '' ? { selling_price: parseFloat(sellingPrice) } : {}),
+          mrp: mrp !== '' ? parseFloat(mrp) : null,
+          ...(hasVariants && variants.length > 0
+            ? {
+                variant_adjustments: variants
+                  .filter((v) => v.id && (parseInt(v.quantity, 10) || 0) !== 0)
+                  .map((v) => ({ id: v.id, change: parseInt(v.quantity, 10) || 0 })),
+              }
+            : {}),
+        };
+
+        const res = await adjustStock(selectedExistingItem.id, restockPayload);
+
+        // Only upload newly selected local photo files (never re-upload existing previews)
+        if (imageFiles.length > 0) {
+          try {
+            await uploadItemImages(selectedExistingItem.id, imageFiles);
+          } catch (imgErr) {
+            console.warn('Image upload warning while restocking product:', imgErr);
+          }
+        }
+
+        const updatedItem = res?.item || {
+          ...selectedExistingItem,
+          quantity: (selectedExistingItem.quantity || 0) + qtyToAdd,
+        };
+        setSuccessItem({ ...updatedItem, _restockedQty: qtyToAdd });
+        onProductCreated?.(updatedItem);
+        onMetaUpdated?.();
+        handleClearFormInputs();
+        return;
+      }
+
       if (isManualUidEnabled && customUid.trim()) {
         const uidClean = customUid.trim();
         let existsInfo = existingUidMap[uidClean.toLowerCase()];
@@ -822,7 +997,18 @@ export default function AddItemSection({
 
     const newStagedItem = {
       id: `staged_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-      uid: isManualUidEnabled && customUid.trim() ? customUid.trim() : '',
+      uid: isManualUidEnabled && customUid.trim() ? customUid.trim() : (selectedExistingItem?.uid || ''),
+      restock_item_id: selectedExistingItem ? selectedExistingItem.id : null,
+      existing_quantity: selectedExistingItem ? (selectedExistingItem.quantity ?? 0) : null,
+      existing_image_url: selectedExistingItem
+        ? (selectedExistingItem.primary_image_url || selectedExistingItem.images?.[0]?.image_url || null)
+        : null,
+      variant_adjustments:
+        selectedExistingItem && hasVariants && variants.length > 0
+          ? variants
+              .filter((v) => v.id && (parseInt(v.quantity, 10) || 0) !== 0)
+              .map((v) => ({ id: v.id, change: parseInt(v.quantity, 10) || 0 }))
+          : null,
       name: name.trim(),
       store: targetStoreId,
       subcategories: [...selectedSubcatIds],
@@ -857,14 +1043,24 @@ export default function AddItemSection({
     };
 
     setStagedItems((prev) => [...prev, newStagedItem]);
-    setFormFeedback(`"${name.trim()}" added to staged queue! (${stagedItems.length + 1} item${stagedItems.length === 0 ? '' : 's'} in list)`);
+    setFormFeedback(
+      selectedExistingItem
+        ? `"${name.trim()}" restock (+${parseInt(initialQuantity, 10) || 0}) added to staged queue! (${stagedItems.length + 1} item${stagedItems.length === 0 ? '' : 's'} in list)`
+        : `"${name.trim()}" added to staged queue! (${stagedItems.length + 1} item${stagedItems.length === 0 ? '' : 's'} in list)`
+    );
     setTimeout(() => setFormFeedback(''), 4000);
 
     // Reset inputs for rapid next product entry
+    setSelectedExistingItem(null);
+    setNameSuggestions([]);
+    setShowSuggestions(false);
+    setHasVariants(false);
+    setVariants([]);
     setName('');
     setCustomUid('');
     setSelectedSubcatIds([]);
     setSupplierId('');
+    setHsnCodeId('');
     setSectionId(isSectionRestricted && currentUser?.section ? String(currentUser.section) : '');
     setCostPrice('');
     setSellingPrice('');
@@ -1213,24 +1409,113 @@ export default function AddItemSection({
     setBatchSuccessCount(null);
     setError('');
 
-    const hasAnyImages = productsToSave.some(
+    const restockProducts = productsToSave.filter((item) => Boolean(item.restock_item_id));
+    const newProducts = productsToSave.filter((item) => !item.restock_item_id);
+
+    let restockSavedCount = 0;
+    let lastRestockedItem = null;
+
+    // 1. Process staged restock items sequentially against existing catalog IDs
+    for (let i = 0; i < restockProducts.length; i++) {
+      const item = restockProducts[i];
+      setBatchProgress({
+        current: i + 1,
+        total: productsToSave.length,
+        name: `Restocking "${item.name}"...`,
+      });
+
+      try {
+        const qtyToAdd = parseInt(
+          item.initialQuantity !== undefined && item.initialQuantity !== ''
+            ? item.initialQuantity
+            : (item.initial_quantity !== undefined && item.initial_quantity !== '' ? item.initial_quantity : item.quantity),
+          10
+        ) || 0;
+
+        const restockPayload = {
+          change: qtyToAdd,
+          reason: 'restock',
+          note: 'Restocked via Add Item lookup',
+          supplier_id: item.supplierId || item.supplier || null,
+          batch_key: batchKeyRef.current,
+          ...(item.costPrice !== undefined && item.costPrice !== ''
+            ? { cost_price: parseFloat(item.costPrice) }
+            : (item.cost_price !== undefined ? { cost_price: parseFloat(item.cost_price) } : {})),
+          ...(item.sellingPrice !== undefined && item.sellingPrice !== ''
+            ? { selling_price: parseFloat(item.sellingPrice) }
+            : (item.selling_price !== undefined ? { selling_price: parseFloat(item.selling_price) } : {})),
+          ...(item.mrp !== undefined || item.mrp_val !== undefined
+            ? { mrp: item.mrp_val ? parseFloat(item.mrp_val) : (item.mrp ? parseFloat(item.mrp) : null) }
+            : {}),
+          ...(Array.isArray(item.variant_adjustments) && item.variant_adjustments.length > 0
+            ? { variant_adjustments: item.variant_adjustments }
+            : {}),
+        };
+
+        const res = await adjustStock(item.restock_item_id, restockPayload);
+        lastRestockedItem = res?.item || lastRestockedItem;
+
+        // Upload only newly attached local photo files (not existing catalog URLs)
+        let newFilesToUpload = [];
+        if (item.imageFiles && item.imageFiles.length > 0) {
+          newFilesToUpload = item.imageFiles;
+        } else if (item.storedImages && item.storedImages.length > 0) {
+          const converted = await Promise.all(
+            item.storedImages.map(async (img, idx) => {
+              const u = img.dataUrl || img.url;
+              if (!u) return null;
+              return await urlToFile(u, img.name || `photo_${idx}.jpg`, img.type);
+            })
+          );
+          newFilesToUpload = converted.filter(Boolean);
+        }
+
+        if (newFilesToUpload.length > 0) {
+          try {
+            await uploadItemImages(item.restock_item_id, newFilesToUpload);
+          } catch (imgErr) {
+            console.warn(`Image upload warning while restocking "${item.name}":`, imgErr);
+          }
+        }
+
+        restockSavedCount++;
+      } catch (err) {
+        console.error(`Error restocking "${item.name}":`, err);
+        setError(`Failed to restock "${item.name}": ${err.message}`);
+        setBatchSubmitting(false);
+        setBatchProgress(null);
+        throw err;
+      }
+    }
+
+    if (newProducts.length === 0) {
+      setBatchSuccessCount(restockSavedCount);
+      onProductCreated?.(lastRestockedItem);
+      onMetaUpdated?.();
+      setBatchSubmitting(false);
+      setBatchProgress(null);
+      if (onAfterSuccess) onAfterSuccess(restockSavedCount);
+      return restockSavedCount;
+    }
+
+    const hasAnyImages = newProducts.some(
       (item) =>
         (item.imageFiles && item.imageFiles.length > 0) ||
         (item.storedImages && item.storedImages.length > 0) ||
         (item.imagePreviews && item.imagePreviews.length > 0)
     );
 
-    // Fast path: bulk endpoint for items without local photos
+    // Fast path: bulk endpoint for new items without local photos
     if (!hasAnyImages) {
       try {
         setBatchProgress({
-          current: productsToSave.length,
+          current: restockProducts.length + newProducts.length,
           total: productsToSave.length,
-          name: `Saving ${productsToSave.length} product(s)...`,
+          name: `Saving ${newProducts.length} new product(s)...`,
         });
 
         const storeTargetId = currentStoreObj?.id || effectiveStoreId;
-        const bulkPayload = productsToSave.map((item) => ({
+        const bulkPayload = newProducts.map((item) => ({
           name: item.name.trim(),
           store: item.store || storeTargetId,
           subcategories: item.subcategories || [],
@@ -1257,9 +1542,9 @@ export default function AddItemSection({
         }));
 
         const bulkRes = await bulkCreateItems(bulkPayload, storeTargetId, batchKeyRef.current);
-        const countSaved = bulkRes.created_count || productsToSave.length;
+        const countSaved = restockSavedCount + (bulkRes.created_count || newProducts.length);
         setBatchSuccessCount(countSaved);
-        onProductCreated?.(null);
+        onProductCreated?.(lastRestockedItem);
         onMetaUpdated?.();
         setBatchSubmitting(false);
         setBatchProgress(null);
@@ -1274,14 +1559,14 @@ export default function AddItemSection({
       }
     }
 
-    // Path with photos: save items sequentially
-    let successCount = 0;
-    let lastCreated = null;
+    // Path with photos: save new items sequentially
+    let successCount = restockSavedCount;
+    let lastCreated = lastRestockedItem;
 
-    for (let i = 0; i < productsToSave.length; i++) {
-      const item = productsToSave[i];
+    for (let i = 0; i < newProducts.length; i++) {
+      const item = newProducts[i];
       setBatchProgress({
-        current: i + 1,
+        current: restockProducts.length + i + 1,
         total: productsToSave.length,
         name: item.name,
       });
@@ -1622,10 +1907,18 @@ export default function AddItemSection({
             <CheckCircle2 size={24} style={{ color: 'var(--color-success)', flexShrink: 0 }} />
             <div>
               <div style={{ fontWeight: 800, fontSize: '1.02rem', color: 'var(--color-success)' }}>
-                Product Added Successfully!
+                {successItem._restockedQty ? 'Stock Added Successfully!' : 'Product Added Successfully!'}
               </div>
               <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-                <strong>{successItem.name}</strong> registered with UID <span className="mono font-bold">{successItem.uid}</span> ({successItem.quantity} initial units).
+                {successItem._restockedQty ? (
+                  <>
+                    Added <strong>+{successItem._restockedQty}</strong> units to <strong>{successItem.name}</strong> (UID <span className="mono font-bold">{successItem.uid}</span> · Updated stock: <strong>{successItem.quantity}</strong> units).
+                  </>
+                ) : (
+                  <>
+                    <strong>{successItem.name}</strong> registered with UID <span className="mono font-bold">{successItem.uid}</span> ({successItem.quantity} initial units).
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -1696,6 +1989,81 @@ export default function AddItemSection({
           </div>
         )}
 
+        {/* Restock Existing Product Banner */}
+        {selectedExistingItem && (
+          <div
+            style={{
+              padding: '10px 14px',
+              marginBottom: '16px',
+              background: 'rgba(16, 185, 129, 0.1)',
+              border: '1px solid rgba(16, 185, 129, 0.35)',
+              borderRadius: 'var(--radius-md)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+              {selectedExistingItem.primary_image_url || selectedExistingItem.images?.[0]?.image_url ? (
+                <img
+                  src={selectedExistingItem.primary_image_url || selectedExistingItem.images?.[0]?.image_url}
+                  alt={selectedExistingItem.name}
+                  style={{
+                    width: '36px',
+                    height: '36px',
+                    borderRadius: 'var(--radius-sm)',
+                    objectFit: 'cover',
+                    border: '1px solid rgba(16, 185, 129, 0.4)',
+                    flexShrink: 0,
+                  }}
+                />
+              ) : (
+                <div
+                  style={{
+                    width: '36px',
+                    height: '36px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--bg-surface)',
+                    border: '1px solid rgba(16, 185, 129, 0.3)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: 'var(--color-success)',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Package size={16} />
+                </div>
+              )}
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--color-success)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span>Restocking Existing Product: {selectedExistingItem.name}</span>
+                  <span className="mono" style={{ fontSize: '0.72rem', padding: '1px 6px', borderRadius: '4px', background: 'var(--bg-surface)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}>
+                    UID: {selectedExistingItem.uid}
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                  Current Stock: <strong>{selectedExistingItem.quantity ?? 0}</strong> units · Saving will add entered quantity to this item&apos;s stock instead of creating a duplicate.
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedExistingItem(null);
+                setCustomUid('');
+              }}
+              className="btn btn-secondary btn-sm"
+              style={{ fontSize: '0.75rem', padding: '4px 10px', flexShrink: 0 }}
+            >
+              Switch to New Product
+            </button>
+          </div>
+        )}
+
         {/* LINE 1: Product Name, Custom UID (if enabled), Subcategory Dropdown, Cost Price, Selling Price, MRP */}
         <div
           className="add-item-grid-line1"
@@ -1709,19 +2077,174 @@ export default function AddItemSection({
           }}
         >
           {/* 1. Product Name */}
-          <div className="add-item-field-name">
+          <div className="add-item-field-name" ref={nameWrapperRef} style={{ position: 'relative' }}>
             <label className="form-label">
               Product Name <span style={{ color: 'var(--color-danger)' }}>*</span>
             </label>
             <input
               type="text"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onFocus={() => {
+                if (!selectedExistingItem && name.trim().length >= 2) {
+                  setShowSuggestions(true);
+                }
+              }}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setName(nextVal);
+                if (!selectedExistingItem && nextVal.trim().length >= 2) {
+                  setShowSuggestions(true);
+                } else {
+                  setShowSuggestions(false);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setShowSuggestions(false);
+                }
+              }}
               placeholder="e.g. Classic Oxford Shirt"
               className="form-input"
               required
               autoFocus
             />
+
+            {/* Older matching products suggestion dropdown */}
+            {!selectedExistingItem && showSuggestions && (loadingSuggestions || nameSuggestions.length > 0) && (
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 4px)',
+                  left: 0,
+                  minWidth: '340px',
+                  width: '100%',
+                  maxWidth: '460px',
+                  maxHeight: '320px',
+                  overflowY: 'auto',
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 'var(--radius-md)',
+                  boxShadow: '0 14px 32px rgba(0, 0, 0, 0.28)',
+                  zIndex: 60,
+                  padding: '6px',
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                    color: 'var(--text-muted)',
+                    padding: '4px 8px 6px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    borderBottom: '1px solid var(--border-subtle)',
+                    marginBottom: '4px',
+                  }}
+                >
+                  <span>Existing Products in Catalog</span>
+                  {loadingSuggestions && <Loader2 size={12} className="animate-spin" />}
+                </div>
+
+                {loadingSuggestions && nameSuggestions.length === 0 ? (
+                  <div style={{ padding: '12px 10px', fontSize: '0.8rem', color: 'var(--text-muted)', textAlign: 'center' }}>
+                    Searching catalog...
+                  </div>
+                ) : (
+                  nameSuggestions.map((sItem) => {
+                    const thumbUrl = sItem.primary_image_url || sItem.images?.[0]?.image_url || null;
+                    const sQty = sItem.quantity ?? 0;
+                    const secName = sItem.section_details?.name || '';
+                    const supName = sItem.supplier_details?.name || '';
+                    return (
+                      <button
+                        key={sItem.id}
+                        type="button"
+                        onClick={() => handleSelectSuggestion(sItem)}
+                        style={{
+                          width: '100%',
+                          textAlign: 'left',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '10px',
+                          padding: '7px 8px',
+                          borderRadius: 'var(--radius-sm)',
+                          border: 'none',
+                          background: 'transparent',
+                          cursor: 'pointer',
+                          color: 'var(--text-primary)',
+                          transition: 'background 0.12s ease',
+                        }}
+                        onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg-surface-hover)'; }}
+                        onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
+                      >
+                        <div
+                          style={{
+                            width: '42px',
+                            height: '42px',
+                            borderRadius: 'var(--radius-sm)',
+                            overflow: 'hidden',
+                            background: 'var(--bg-surface-hover)',
+                            border: '1px solid var(--border-subtle)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {thumbUrl ? (
+                            <img
+                              src={thumbUrl}
+                              alt={sItem.name}
+                              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                            />
+                          ) : (
+                            <Package size={18} style={{ color: 'var(--text-muted)' }} />
+                          )}
+                        </div>
+
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: '0.84rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {sItem.name}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                            <span className="mono" style={{ fontWeight: 600 }}>#{sItem.uid}</span>
+                            <span>·</span>
+                            <span style={{ color: sQty > 0 ? 'var(--color-success)' : 'var(--color-danger)', fontWeight: 700 }}>
+                              {sQty} in stock
+                            </span>
+                            <span>·</span>
+                            <span>Sell ₹{parseFloat(sItem.selling_price || 0).toFixed(0)}</span>
+                            {(secName || supName) && (
+                              <span style={{ color: 'var(--text-muted)' }}>
+                                · {[secName, supName].filter(Boolean).join(' / ')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <span
+                          style={{
+                            fontSize: '0.68rem',
+                            fontWeight: 700,
+                            padding: '3px 7px',
+                            borderRadius: 'var(--radius-pill)',
+                            background: 'rgba(16, 185, 129, 0.14)',
+                            color: 'var(--color-success)',
+                            border: '1px solid rgba(16, 185, 129, 0.3)',
+                            flexShrink: 0,
+                          }}
+                        >
+                          Add Stock
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
           </div>
 
           {/* 1b. Custom UID (Only shown if manual UID is enabled for this store) */}
@@ -1741,19 +2264,27 @@ export default function AddItemSection({
                   placeholder="e.g. 10245 (auto if blank)"
                   className="form-input mono"
                   style={{
-                    borderColor: existingUidMap[customUid.trim().toLowerCase()]?.exists
+                    borderColor: selectedExistingItem
+                      ? 'var(--color-success)'
+                      : existingUidMap[customUid.trim().toLowerCase()]?.exists
                       ? 'var(--color-danger)'
                       : (customUid.trim() && !checkingUids[customUid.trim().toLowerCase()] && existingUidMap[customUid.trim().toLowerCase()]?.exists === false)
                       ? 'var(--color-success)'
                       : undefined,
-                    background: existingUidMap[customUid.trim().toLowerCase()]?.exists
+                    background: !selectedExistingItem && existingUidMap[customUid.trim().toLowerCase()]?.exists
                       ? 'var(--color-danger-bg)'
                       : undefined,
-                    color: existingUidMap[customUid.trim().toLowerCase()]?.exists
+                    color: !selectedExistingItem && existingUidMap[customUid.trim().toLowerCase()]?.exists
                       ? 'var(--color-danger)'
                       : undefined,
                   }}
-                  title={existingUidMap[customUid.trim().toLowerCase()]?.exists ? `UID already in use by: ${existingUidMap[customUid.trim().toLowerCase()]?.item_name}` : 'Custom product barcode/UID (scan or type)'}
+                  title={
+                    selectedExistingItem
+                      ? `Restocking existing product UID: ${selectedExistingItem.uid}`
+                      : existingUidMap[customUid.trim().toLowerCase()]?.exists
+                      ? `UID already in use by: ${existingUidMap[customUid.trim().toLowerCase()]?.item_name}`
+                      : 'Custom product barcode/UID (scan or type)'
+                  }
                 />
                 {customUid && checkingUids[customUid.trim().toLowerCase()] && (
                   <Loader2
@@ -2142,15 +2673,22 @@ export default function AddItemSection({
 
           {/* 2. Stock Quantity */}
           <div className="add-item-field-qty">
-            <label className="form-label">
-              Quantity <span style={{ color: 'var(--color-danger)' }}>*</span>
+            <label className="form-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' }}>
+              <span>
+                {selectedExistingItem ? 'Quantity to Add' : 'Quantity'} <span style={{ color: 'var(--color-danger)' }}>*</span>
+              </span>
+              {selectedExistingItem && (
+                <span style={{ fontSize: '0.68rem', color: 'var(--color-success)', fontWeight: 700 }}>
+                  Current: {selectedExistingItem.quantity ?? 0}
+                </span>
+              )}
             </label>
             <input
               type="number"
-              min="0"
+              min={selectedExistingItem ? '1' : '0'}
               value={initialQuantity}
               onChange={(e) => setInitialQuantity(e.target.value)}
-              placeholder="0"
+              placeholder={selectedExistingItem ? '1' : '0'}
               className="form-input mono"
               required
             />
@@ -2488,7 +3026,7 @@ export default function AddItemSection({
             }}
           >
             <ListPlus size={16} />
-            <span>Add to List</span>
+            <span>{selectedExistingItem ? 'Add Restock to List' : 'Add to List'}</span>
           </button>
 
           <button
@@ -2507,12 +3045,12 @@ export default function AddItemSection({
             {loading ? (
               <>
                 <Loader2 size={16} className="animate-spin" />
-                <span>Registering...</span>
+                <span>{selectedExistingItem ? 'Updating Stock...' : 'Registering...'}</span>
               </>
             ) : (
               <>
                 <Check size={16} />
-                <span>Add Product</span>
+                <span>{selectedExistingItem ? 'Add to Existing Stock' : 'Add Product'}</span>
               </>
             )}
           </button>
@@ -3169,6 +3707,25 @@ export default function AddItemSection({
                             title={item._errors?.name || item._warningsMap?.name || ''}
                             required
                           />
+                          {item.restock_item_id && (
+                            <div
+                              style={{
+                                marginTop: '4px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                padding: '1px 6px',
+                                borderRadius: 'var(--radius-pill)',
+                                background: 'rgba(16, 185, 129, 0.14)',
+                                border: '1px solid rgba(16, 185, 129, 0.35)',
+                                color: 'var(--color-success)',
+                                fontSize: '0.67rem',
+                                fontWeight: 700,
+                              }}
+                            >
+                              <span>RESTOCK (+{item.initialQuantity} · Was {item.existing_quantity ?? 0})</span>
+                            </div>
+                          )}
                         </td>
 
                         {/* 4. Subcategories */}
