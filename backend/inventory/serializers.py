@@ -241,6 +241,9 @@ class SupplierSerializer(serializers.ModelSerializer):
 class SupplierOrderItemSerializer(serializers.ModelSerializer):
     sold_quantity = serializers.SerializerMethodField()
     current_quantity = serializers.SerializerMethodField()
+    broken_quantity = serializers.SerializerMethodField()
+    selling_price = serializers.SerializerMethodField()
+    profit_margin_pct = serializers.SerializerMethodField()
 
     class Meta:
         model = SupplierOrderItem
@@ -253,11 +256,14 @@ class SupplierOrderItemSerializer(serializers.ModelSerializer):
             'quantity',
             'sold_quantity',
             'current_quantity',
+            'broken_quantity',
             'cost_price',
+            'selling_price',
+            'profit_margin_pct',
             'line_total',
             'created_at',
         ]
-        read_only_fields = ['id', 'created_at', 'sold_quantity', 'current_quantity']
+        read_only_fields = ['id', 'created_at', 'sold_quantity', 'current_quantity', 'broken_quantity', 'selling_price', 'profit_margin_pct']
 
     def get_sold_quantity(self, obj):
         if not obj.item:
@@ -270,6 +276,25 @@ class SupplierOrderItemSerializer(serializers.ModelSerializer):
         if not obj.item:
             return 0
         return int(obj.item.quantity or 0)
+
+    def get_broken_quantity(self, obj):
+        if not obj.item:
+            return 0
+        from django.db.models import Sum
+        broken = obj.item.broken_reports.aggregate(total=Sum('quantity'))['total'] or 0
+        return int(broken)
+
+    def get_selling_price(self, obj):
+        if obj.item and obj.item.selling_price is not None:
+            return float(obj.item.selling_price)
+        return None
+
+    def get_profit_margin_pct(self, obj):
+        cost = float(obj.cost_price or 0)
+        sp = float(obj.item.selling_price) if (obj.item and obj.item.selling_price is not None) else None
+        if sp is not None and sp > 0:
+            return round(((sp - cost) / sp) * 100, 1)
+        return None
 
 
 class SupplierOrderAttachmentSerializer(serializers.ModelSerializer):

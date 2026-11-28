@@ -1104,48 +1104,91 @@ export default function SupplierDetailView({
 
                                 {ord.items && ord.items.length > 0 ? (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                                    {ord.items.map((it) => (
-                                      <div
-                                        key={it.id}
-                                        className="supplier-order-line-item-row"
-                                      >
-                                        <div style={{ minWidth: '220px', flex: '1 1 auto' }}>
-                                          <div className="supplier-line-item-title">{it.item_name}</div>
-                                          {it.item_uid && (
-                                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontFamily: 'monospace' }}>
-                                              UID: {it.item_uid}
+                                    {ord.items.map((it) => {
+                                      const costPrice = parseFloat(it.cost_price || 0);
+                                      const sellingPrice = it.selling_price !== null && it.selling_price !== undefined ? parseFloat(it.selling_price) : null;
+                                      const marginPct = it.profit_margin_pct !== null && it.profit_margin_pct !== undefined ? parseFloat(it.profit_margin_pct) : (
+                                        sellingPrice && sellingPrice > 0 ? parseFloat((((sellingPrice - costPrice) / sellingPrice) * 100).toFixed(1)) : null
+                                      );
+
+                                      return (
+                                        <div
+                                          key={it.id}
+                                          className="supplier-order-line-item-row"
+                                          style={{ flexWrap: 'wrap', gap: '12px' }}
+                                        >
+                                          <div style={{ minWidth: '180px', flex: '1 1 200px' }}>
+                                            <div className="supplier-line-item-title">{it.item_name}</div>
+                                            {it.item_uid && (
+                                              <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontFamily: 'monospace' }}>
+                                                UID: {it.item_uid}
+                                              </div>
+                                            )}
+                                          </div>
+
+                                          {/* Price & Margin Details */}
+                                          <div className="supplier-line-item-pricing-box">
+                                            <div style={{ textAlign: 'center', minWidth: '60px' }}>
+                                              <div className="supplier-line-item-stat-label">Cost</div>
+                                              <div className="supplier-line-item-price-val">
+                                                {currencySymbol}{costPrice.toFixed(2)}
+                                              </div>
                                             </div>
-                                          )}
-                                        </div>
+                                            <div style={{ width: '1px', height: '22px', background: 'var(--border-color)' }}></div>
+                                            <div style={{ textAlign: 'center', minWidth: '60px' }}>
+                                              <div className="supplier-line-item-stat-label">Selling</div>
+                                              <div className="supplier-line-item-price-val" style={{ color: sellingPrice ? 'var(--text-primary)' : 'var(--text-muted)' }}>
+                                                {sellingPrice !== null ? `${currencySymbol}${sellingPrice.toFixed(2)}` : '—'}
+                                              </div>
+                                            </div>
+                                            <div style={{ width: '1px', height: '22px', background: 'var(--border-color)' }}></div>
+                                            <div style={{ textAlign: 'center', minWidth: '65px' }}>
+                                              <div className="supplier-line-item-stat-label">Margin</div>
+                                              {marginPct !== null ? (
+                                                <span className={`supplier-line-item-margin-pill ${marginPct >= 0 ? 'supplier-line-item-margin-positive' : 'supplier-line-item-margin-negative'}`}>
+                                                  {marginPct > 0 ? `+${marginPct}%` : `${marginPct}%`}
+                                                </span>
+                                              ) : (
+                                                <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>—</span>
+                                              )}
+                                            </div>
+                                          </div>
 
-                                        {/* Stock Metrics: Qty Added, Sold, and Current Stock arranged horizontally */}
-                                        <div className="supplier-line-item-badge-grid">
-                                          <div style={{ textAlign: 'center', minWidth: '55px' }}>
-                                            <div className="supplier-line-item-stat-label">Added</div>
-                                            <div className="supplier-line-item-stat-added">{it.quantity}</div>
+                                          {/* Stock Metrics: Added, Sold, Current, and Broken */}
+                                          <div className="supplier-line-item-badge-grid">
+                                            <div style={{ textAlign: 'center', minWidth: '50px' }}>
+                                              <div className="supplier-line-item-stat-label">Added</div>
+                                              <div className="supplier-line-item-stat-added">{it.quantity}</div>
+                                            </div>
+                                            <div style={{ width: '1px', height: '22px', background: 'var(--border-color)' }}></div>
+                                            <div style={{ textAlign: 'center', minWidth: '50px' }}>
+                                              <div className="supplier-line-item-stat-label">Sold</div>
+                                              <div className="supplier-line-item-stat-sold">{it.sold_quantity ?? 0}</div>
+                                            </div>
+                                            <div style={{ width: '1px', height: '22px', background: 'var(--border-color)' }}></div>
+                                            <div style={{ textAlign: 'center', minWidth: '50px' }}>
+                                              <div className="supplier-line-item-stat-label">Current</div>
+                                              <div className="supplier-line-item-stat-current">{it.current_quantity ?? 0}</div>
+                                            </div>
+                                            <div style={{ width: '1px', height: '22px', background: 'var(--border-color)' }}></div>
+                                            <div style={{ textAlign: 'center', minWidth: '50px' }}>
+                                              <div className="supplier-line-item-stat-label">Broken</div>
+                                              <div className="supplier-line-item-stat-broken">{it.broken_quantity ?? 0}</div>
+                                            </div>
                                           </div>
-                                          <div style={{ width: '1px', height: '22px', background: 'var(--border-color)' }}></div>
-                                          <div style={{ textAlign: 'center', minWidth: '55px' }}>
-                                            <div className="supplier-line-item-stat-label">Sold</div>
-                                            <div className="supplier-line-item-stat-sold">{it.sold_quantity ?? 0}</div>
-                                          </div>
-                                          <div style={{ width: '1px', height: '22px', background: 'var(--border-color)' }}></div>
-                                          <div style={{ textAlign: 'center', minWidth: '55px' }}>
-                                            <div className="supplier-line-item-stat-label">Current</div>
-                                            <div className="supplier-line-item-stat-current">{it.current_quantity ?? 0}</div>
-                                          </div>
-                                        </div>
 
-                                        <div style={{ textAlign: 'right', minWidth: '120px', flex: '0 0 auto' }}>
-                                          <div className="supplier-line-item-total">
-                                            {currencySymbol}{parseFloat(it.line_total).toFixed(2)}
-                                          </div>
-                                          <div className="supplier-line-item-unit-cost">
-                                            @{currencySymbol}{parseFloat(it.cost_price).toFixed(2)}
+                                          {/* Line Total & Unit Cost */}
+                                          <div style={{ textAlign: 'right', minWidth: '110px', flex: '0 0 auto', marginLeft: 'auto' }}>
+                                            <div className="supplier-line-item-total">
+                                              {currencySymbol}{parseFloat(it.line_total).toFixed(2)}
+                                            </div>
+                                            <div className="supplier-line-item-unit-cost">
+                                              {it.quantity} @ {currencySymbol}{costPrice.toFixed(2)}
+                                            </div>
                                           </div>
                                         </div>
-                                      </div>
-                                    ))}
+                                      );
+                                    })}
                                   </div>
                                 ) : (
                                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
