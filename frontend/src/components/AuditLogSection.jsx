@@ -137,6 +137,7 @@ export default function AuditLogSection({
     total_inward: 0,
     total_outward: 0,
     total_damaged: 0,
+    current_stock: 0,
   });
 
   // Filters
@@ -220,6 +221,7 @@ export default function AuditLogSection({
           total_inward: data.total_inward || 0,
           total_outward: data.total_outward || 0,
           total_damaged: data.total_damaged || 0,
+          current_stock: data.current_stock ?? 0,
         });
       }
     } catch (err) {
@@ -387,6 +389,7 @@ export default function AuditLogSection({
   const totalInward = summaryMetrics.total_inward;
   const totalOutward = summaryMetrics.total_outward;
   const totalDamaged = summaryMetrics.total_damaged;
+  const currentStock = summaryMetrics.current_stock ?? 0;
 
   return (
     <div className="audit-section-root">
@@ -513,7 +516,7 @@ export default function AuditLogSection({
         className="audit-kpi-grid"
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
           gap: '16px',
           marginBottom: '24px',
         }}
@@ -593,6 +596,33 @@ export default function AuditLogSection({
             </div>
             <div className="audit-kpi-value" style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--color-danger)' }}>
               -{totalOutward}
+            </div>
+          </div>
+        </div>
+
+        {/* Units Present Currently */}
+        <div className="glass-panel audit-kpi-card" style={{ padding: '18px 20px', display: 'flex', alignItems: 'center', gap: '14px' }}>
+          <div
+            className="audit-kpi-icon-box"
+            style={{
+              width: '44px',
+              height: '44px',
+              borderRadius: 'var(--radius-md)',
+              background: 'rgba(6, 182, 212, 0.12)',
+              color: '#06B6D4',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Package size={22} />
+          </div>
+          <div>
+            <div className="audit-kpi-label" style={{ fontSize: '0.76rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>
+              Units Present Currently
+            </div>
+            <div className="audit-kpi-value" style={{ fontSize: '1.45rem', fontWeight: 800, color: '#06B6D4' }}>
+              {currentStock} Units
             </div>
           </div>
         </div>

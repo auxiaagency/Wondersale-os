@@ -140,3 +140,26 @@ class AuditLogSearchScopeTests(TestCase):
         )
         self.assertEqual(summary_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(summary_resp.data['total_entries'], 1)
+
+    def test_audit_summary_excludes_returns_from_total_units_added(self):
+        item = Item.objects.create(
+            uid='RET-TEST-100',
+            name='Return Calc Item',
+            store=self.store,
+            cost_price=Decimal('100.00'),
+            selling_price=Decimal('150.00'),
+            quantity=0,
+        )
+        adjust_stock(item=item, change=10, reason=StockMovement.REASON_RESTOCK, note='Purchased 10')
+        adjust_stock(item=item, change=-9, reason=StockMovement.REASON_SALE, note='Sold 9')
+        adjust_stock(item=item, change=1, reason=StockMovement.REASON_RETURN, note='Returned 1')
+
+        summary_resp = self.client.get(
+            '/api/inventory/stock-movements/audit-summary/',
+            {'search': 'RET-TEST-100', 'search_by': 'name_uid'},
+        )
+        self.assertEqual(summary_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_resp.data['total_inward'], 10)
+        self.assertEqual(summary_resp.data['total_outward'], 9)
+        self.assertEqual(summary_resp.data['total_entries'], 3)
+        self.assertEqual(summary_resp.data['current_stock'], 2)

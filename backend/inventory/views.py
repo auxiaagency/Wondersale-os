@@ -2931,15 +2931,26 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
         from django.db.models import Sum, Count, Case, When, F
         stats = qs.aggregate(
             total_entries=Count('id'),
-            total_inward=Sum(Case(When(change__gt=0, then=F('change')), default=0)),
+            total_inward=Sum(
+                Case(
+                    When(Q(change__gt=0) & ~Q(reason=StockMovement.REASON_RETURN), then=F('change')),
+                    default=0,
+                )
+            ),
             total_outward=Sum(Case(When(change__lt=0, then=-F('change')), default=0)),
             total_damaged=Sum(Case(When(reason='damage', change__lt=0, then=-F('change')), default=0)),
+        )
+        current_stock = (
+            Item.objects.filter(id__in=qs.values('item_id').distinct())
+            .aggregate(total=Sum('quantity'))['total']
+            or 0
         )
         return Response({
             'total_entries': stats['total_entries'] or 0,
             'total_inward': stats['total_inward'] or 0,
             'total_outward': stats['total_outward'] or 0,
             'total_damaged': stats['total_damaged'] or 0,
+            'current_stock': current_stock,
         }, status=status.HTTP_200_OK)
 
 
