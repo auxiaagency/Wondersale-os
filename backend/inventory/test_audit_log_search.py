@@ -163,3 +163,58 @@ class AuditLogSearchScopeTests(TestCase):
         self.assertEqual(summary_resp.data['total_outward'], 9)
         self.assertEqual(summary_resp.data['total_entries'], 3)
         self.assertEqual(summary_resp.data['current_stock'], 2)
+
+    def test_exact_uid_and_exact_name_take_strict_priority_over_close_matches(self):
+        exact_item = Item.objects.create(
+            uid='25552',
+            name='Solar Light',
+            store=self.store,
+            cost_price=Decimal('100.00'),
+            selling_price=Decimal('199.00'),
+            quantity=0,
+        )
+        prefix_item = Item.objects.create(
+            uid='255520',
+            name='Solar Light Pro',
+            store=self.store,
+            cost_price=Decimal('150.00'),
+            selling_price=Decimal('299.00'),
+            quantity=0,
+        )
+        close_item = Item.objects.create(
+            uid='25557',
+            name='Speaker',
+            store=self.store,
+            cost_price=Decimal('200.00'),
+            selling_price=Decimal('399.00'),
+            quantity=0,
+        )
+
+        mv_exact = adjust_stock(item=exact_item, change=5, reason=StockMovement.REASON_RESTOCK, note='Stock 25552')
+        mv_prefix = adjust_stock(item=prefix_item, change=8, reason=StockMovement.REASON_RESTOCK, note='Stock 255520')
+        mv_close = adjust_stock(item=close_item, change=4, reason=StockMovement.REASON_RESTOCK, note='Stock 25557')
+
+        # 1. Partial prefix without exact match shows all similar UIDs
+        partial_ids = self._get_ids({'search': '2555', 'search_by': 'name_uid'})
+        self.assertCountEqual(partial_ids, [mv_exact.id, mv_prefix.id, mv_close.id])
+
+        # 2. Full exact UID ('25552') shows ONLY exact UID item & KPIs (excludes '255520')
+        exact_uid_ids = self._get_ids({'search': '25552', 'search_by': 'name_uid'})
+        self.assertEqual(exact_uid_ids, [mv_exact.id])
+
+        summary_exact = self.client.get(
+            '/api/inventory/stock-movements/audit-summary/',
+            {'search': '25552', 'search_by': 'name_uid'},
+        )
+        self.assertEqual(summary_exact.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_exact.data['total_entries'], 1)
+        self.assertEqual(summary_exact.data['total_inward'], 5)
+        self.assertEqual(summary_exact.data['current_stock'], 5)
+
+        # 3. Full exact Name ('Solar Light') excludes 'Solar Light Pro'
+        exact_name_ids = self._get_ids({'search': 'Solar Light', 'search_by': 'name_uid'})
+        self.assertEqual(exact_name_ids, [mv_exact.id])
+
+        # 4. Partial Name ('Solar Lig') shows both similar products
+        partial_name_ids = self._get_ids({'search': 'Solar Lig', 'search_by': 'name_uid'})
+        self.assertCountEqual(partial_name_ids, [mv_exact.id, mv_prefix.id])

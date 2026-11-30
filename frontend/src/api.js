@@ -1043,7 +1043,7 @@ export async function fetchStockMovements(id, params = {}) {
   return res.json();
 }
 
-export async function fetchAllStockMovements(params = {}) {
+export async function fetchAllStockMovements(params = {}, { signal } = {}) {
   const url = new URL(`${window.location.origin}${API_BASE}/stock-movements/`);
   Object.entries(params).forEach(([key, val]) => {
     if (val !== undefined && val !== null && val !== '') {
@@ -1052,12 +1052,13 @@ export async function fetchAllStockMovements(params = {}) {
   });
   const res = await fetch(url.toString(), {
     headers: getAuthHeaders(),
+    signal,
   });
   if (!res.ok) throw new Error('Failed to fetch stock ledger movements');
   return res.json();
 }
 
-export async function fetchStockMovementsSummary(params = {}) {
+export async function fetchStockMovementsSummary(params = {}, { signal } = {}) {
   const url = new URL(`${window.location.origin}${API_BASE}/stock-movements/audit-summary/`);
   Object.entries(params).forEach(([key, val]) => {
     if (val !== undefined && val !== null && val !== '') {
@@ -1066,6 +1067,7 @@ export async function fetchStockMovementsSummary(params = {}) {
   });
   const res = await fetch(url.toString(), {
     headers: getAuthHeaders(),
+    signal,
   });
   if (!res.ok) throw new Error('Failed to fetch stock audit summary');
   return res.json();

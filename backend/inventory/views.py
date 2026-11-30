@@ -2797,14 +2797,17 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset()
         member = get_current_staff(self.request)
+        item_scope_qs = Item.objects.all()
 
         # Enforce store location data isolation:
         if member and not member.is_owner and member.store is not None:
             qs = qs.filter(item__store=member.store)
+            item_scope_qs = item_scope_qs.filter(store=member.store)
         else:
             store_id = self.request.query_params.get('store')
             if store_id:
                 qs = qs.filter(item__store_id=store_id)
+                item_scope_qs = item_scope_qs.filter(store_id=store_id)
 
         item_id = self.request.query_params.get('item')
         if item_id:
@@ -2850,40 +2853,88 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
                 if digits and digits != search:
                     phone_terms.append(digits)
 
-                order_q = Q()
+                exact_order_q = Q()
                 for term in phone_terms:
-                    order_q |= Q(customer_phone__icontains=term) | Q(customer__phone__icontains=term)
+                    exact_order_q |= Q(customer_phone__iexact=term) | Q(customer__phone__iexact=term)
 
-                matched_invoices = list(
-                    SaleOrder.objects.filter(order_q)
+                exact_invoices = list(
+                    SaleOrder.objects.filter(exact_order_q)
                     .values_list('invoice_number', flat=True)
                     .distinct()[:200]
                 )
-                phone_q = Q(note__iregex=rf'\([^)]*{re.escape(search)}[^)]*\)')
+                exact_phone_q = Q(note__icontains=f"({search})")
                 if digits and digits != search:
-                    phone_q |= Q(note__iregex=rf'\([^)]*{re.escape(digits)}[^)]*\)')
-                for inv_num in matched_invoices:
+                    exact_phone_q |= Q(note__icontains=f"({digits})")
+                for inv_num in exact_invoices:
                     if inv_num:
-                        phone_q |= Q(note__icontains=f"#{inv_num}")
-                qs = qs.filter(phone_q)
+                        exact_phone_q |= (
+                            Q(note__icontains=f"#{inv_num} ") |
+                            Q(note__icontains=f"#{inv_num}(") |
+                            Q(note__iendswith=f"#{inv_num}")
+                        )
+
+                if qs.filter(exact_phone_q).exists():
+                    qs = qs.filter(exact_phone_q)
+                else:
+                    order_q = Q()
+                    for term in phone_terms:
+                        order_q |= Q(customer_phone__icontains=term) | Q(customer__phone__icontains=term)
+
+                    matched_invoices = list(
+                        SaleOrder.objects.filter(order_q)
+                        .values_list('invoice_number', flat=True)
+                        .distinct()[:200]
+                    )
+                    phone_q = Q(note__iregex=rf'\([^)]*{re.escape(search)}[^)]*\)')
+                    if digits and digits != search:
+                        phone_q |= Q(note__iregex=rf'\([^)]*{re.escape(digits)}[^)]*\)')
+                    for inv_num in matched_invoices:
+                        if inv_num:
+                            phone_q |= Q(note__icontains=f"#{inv_num}")
+                    qs = qs.filter(phone_q)
             elif search_by == 'invoice':
                 clean_inv = search.lstrip('#').strip()
                 if clean_inv:
-                    inv_q = Q(note__iregex=rf'#[^\s(]*{re.escape(clean_inv)}')
-                    matched_orders = list(
+                    exact_inv_q = (
+                        Q(note__icontains=f"#{clean_inv} ") |
+                        Q(note__icontains=f"#{clean_inv}(") |
+                        Q(note__iendswith=f"#{clean_inv}")
+                    )
+                    exact_orders = list(
                         SaleOrder.objects.filter(
-                            Q(invoice_number__icontains=clean_inv) |
-                            Q(return_reference__icontains=clean_inv)
+                            Q(invoice_number__iexact=clean_inv) |
+                            Q(return_reference__iexact=clean_inv)
                         )
                         .values_list('invoice_number', 'return_reference')
                         .distinct()[:200]
                     )
-                    for inv_num, ret_ref in matched_orders:
-                        if inv_num:
-                            inv_q |= Q(note__icontains=inv_num)
-                        if ret_ref:
-                            inv_q |= Q(note__icontains=ret_ref)
-                    qs = qs.filter(inv_q)
+                    for inv_num, ret_ref in exact_orders:
+                        for token in (inv_num, ret_ref):
+                            if token:
+                                exact_inv_q |= (
+                                    Q(note__icontains=f"#{token} ") |
+                                    Q(note__icontains=f"#{token}(") |
+                                    Q(note__iendswith=f"#{token}")
+                                )
+
+                    if qs.filter(exact_inv_q).exists():
+                        qs = qs.filter(exact_inv_q)
+                    else:
+                        inv_q = Q(note__iregex=rf'#[^\s(]*{re.escape(clean_inv)}')
+                        matched_orders = list(
+                            SaleOrder.objects.filter(
+                                Q(invoice_number__icontains=clean_inv) |
+                                Q(return_reference__icontains=clean_inv)
+                            )
+                            .values_list('invoice_number', 'return_reference')
+                            .distinct()[:200]
+                        )
+                        for inv_num, ret_ref in matched_orders:
+                            if inv_num:
+                                inv_q |= Q(note__icontains=inv_num)
+                            if ret_ref:
+                                inv_q |= Q(note__icontains=ret_ref)
+                        qs = qs.filter(inv_q)
             elif search_by == 'staff':
                 qs = qs.filter(
                     Q(performed_by_name__icontains=search) |
@@ -2904,11 +2955,16 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
                     Q(performed_by__staff_id__icontains=search)
                 )
             else:
-                # Default: 'name_uid' — search strictly by Product Name & UID/Barcode
-                qs = qs.filter(
-                    Q(item__name__icontains=search) |
-                    Q(item__uid__icontains=search)
-                )
+                # Default: 'name_uid' — exact UID or exact Name takes strict priority when found
+                if item_scope_qs.filter(uid__iexact=search).exists():
+                    qs = qs.filter(item__uid__iexact=search)
+                elif item_scope_qs.filter(name__iexact=search).exists():
+                    qs = qs.filter(item__name__iexact=search)
+                else:
+                    qs = qs.filter(
+                        Q(item__name__icontains=search) |
+                        Q(item__uid__icontains=search)
+                    )
 
         start_time = parse_filter_datetime(self.request.query_params.get('start_time'))
         end_time = parse_filter_datetime(self.request.query_params.get('end_time'))

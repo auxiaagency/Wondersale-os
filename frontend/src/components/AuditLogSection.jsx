@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   History,
   Search,
@@ -184,7 +184,17 @@ export default function AuditLogSection({
     return params;
   }, [searchQuery, searchBy, reasonFilter, staffFilter, filterStoreId, timelineRange]);
 
-  const loadMovements = useCallback(async (targetPage = auditPage) => {
+  const activeFetchControllerRef = useRef(null);
+  const latestRequestSeqRef = useRef(0);
+
+  const loadAuditData = useCallback(async (targetPage = auditPage) => {
+    if (activeFetchControllerRef.current) {
+      activeFetchControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeFetchControllerRef.current = controller;
+    const reqSeq = ++latestRequestSeqRef.current;
+
     setLoading(true);
     setError('');
     try {
@@ -195,47 +205,56 @@ export default function AuditLogSection({
         page_size: auditPageSize,
       };
 
-      const data = await fetchAllStockMovements(pageParams);
-      if (data && typeof data === 'object' && Array.isArray(data.results)) {
-        setMovements(data.results);
-        setTotalCount(data.count || 0);
+      const [movData, sumData] = await Promise.all([
+        fetchAllStockMovements(pageParams, { signal: controller.signal }),
+        fetchStockMovementsSummary(baseParams, { signal: controller.signal }),
+      ]);
+
+      if (controller.signal.aborted || reqSeq !== latestRequestSeqRef.current) {
+        return;
+      }
+
+      if (movData && typeof movData === 'object' && Array.isArray(movData.results)) {
+        setMovements(movData.results);
+        setTotalCount(movData.count || 0);
       } else {
-        const list = Array.isArray(data) ? data : (data?.results || []);
+        const list = Array.isArray(movData) ? movData : (movData?.results || []);
         setMovements(list);
         setTotalCount(list.length);
       }
-    } catch (err) {
-      setError(err.message || 'Failed to load stock audit ledger.');
-    } finally {
-      setLoading(false);
-    }
-  }, [buildFilterParams, auditPage, auditPageSize]);
 
-  const loadSummary = useCallback(async () => {
-    try {
-      const baseParams = buildFilterParams();
-      const data = await fetchStockMovementsSummary(baseParams);
-      if (data) {
+      if (sumData) {
         setSummaryMetrics({
-          total_entries: data.total_entries || 0,
-          total_inward: data.total_inward || 0,
-          total_outward: data.total_outward || 0,
-          total_damaged: data.total_damaged || 0,
-          current_stock: data.current_stock ?? 0,
+          total_entries: sumData.total_entries || 0,
+          total_inward: sumData.total_inward || 0,
+          total_outward: sumData.total_outward || 0,
+          total_damaged: sumData.total_damaged || 0,
+          current_stock: sumData.current_stock ?? 0,
         });
       }
     } catch (err) {
-      console.error('Failed to load audit summary:', err);
+      if (err?.name === 'AbortError' || controller.signal.aborted || reqSeq !== latestRequestSeqRef.current) {
+        return;
+      }
+      setError(err.message || 'Failed to load stock audit ledger.');
+    } finally {
+      if (!controller.signal.aborted && reqSeq === latestRequestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [buildFilterParams]);
+  }, [buildFilterParams, auditPage, auditPageSize]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      loadMovements();
-      loadSummary();
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [loadMovements, loadSummary]);
+      loadAuditData();
+    }, 260);
+    return () => {
+      clearTimeout(timer);
+      if (activeFetchControllerRef.current) {
+        activeFetchControllerRef.current.abort();
+      }
+    };
+  }, [loadAuditData]);
 
   // Persistent staff list so options don't vanish on filter
   const [allStaffList, setAllStaffList] = useState([]);
@@ -493,14 +512,14 @@ export default function AuditLogSection({
             ) : (
               <>
                 <FileSpreadsheet size={14} />
-                <span>Export to CSV ({filteredMovements.length})</span>
+                <span>Export to CSV ({totalEntries})</span>
               </>
             )}
           </button>
 
           <button
             type="button"
-            onClick={loadMovements}
+            onClick={() => loadAuditData()}
             className="btn btn-secondary audit-refresh-btn"
             style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.84rem' }}
             title="Refresh Ledger"
@@ -882,7 +901,7 @@ export default function AuditLogSection({
                     <History size={44} style={{ color: 'var(--text-muted)', margin: '0 auto 14px' }} />
                     <h3 style={{ fontSize: '1.2rem', marginBottom: '6px' }}>No Ledger Movements Found</h3>
                     <p style={{ color: 'var(--text-muted)', fontSize: '0.88rem', maxWidth: '420px', margin: '0 auto' }}>
-                      {searchQuery || reasonFilter || staffFilter || dateFilter !== 'all'
+                      {searchQuery || reasonFilter || staffFilter || (timelineRange && !timelineRange.isAllTime)
                         ? 'No stock movements match your search and filter criteria.'
                         : 'Stock movements will be logged here whenever items are added, restocked, or adjusted.'}
                     </p>
