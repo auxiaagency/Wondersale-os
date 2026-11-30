@@ -39,6 +39,15 @@ const REASON_METAS = {
   manual_adjustment: { label: 'Manual Adjustment', color: '#64748B', bg: 'rgba(100, 116, 139, 0.14)', icon: SlidersHorizontal },
 };
 
+const AUDIT_SEARCH_SCOPES = [
+  { value: 'name_uid', label: 'Name & UID', placeholder: 'Search by product name or UID / barcode...' },
+  { value: 'phone', label: 'Phone Number', placeholder: 'Search by customer phone number...' },
+  { value: 'invoice', label: 'Invoice Number', placeholder: 'Search by invoice number (e.g. INV-...)...' },
+  { value: 'staff', label: 'Staff / User', placeholder: 'Search by staff name, ID, or role...' },
+  { value: 'note', label: 'Audit Note', placeholder: 'Search in audit notes / descriptions...' },
+  { value: 'all', label: 'All Fields', placeholder: 'Search product, UID, note, or staff...' },
+];
+
 export function getRoleBadgeStyle(roleName) {
   const r = (roleName || '').toLowerCase();
   if (r.includes('owner') || r.includes('admin')) {
@@ -132,6 +141,7 @@ export default function AuditLogSection({
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchBy, setSearchBy] = useState('name_uid');
   const [reasonFilter, setReasonFilter] = useState('');
   const [staffFilter, setStaffFilter] = useState('');
   const [timelineRange, setTimelineRange] = useState({ isAllTime: true });
@@ -144,9 +154,17 @@ export default function AuditLogSection({
     }
   }, [selectedStore]);
 
+  // Reset pagination to page 1 when search/filter criteria change
+  useEffect(() => {
+    setAuditPage(1);
+  }, [searchQuery, searchBy, reasonFilter, staffFilter, filterStoreId, timelineRange]);
+
   const buildFilterParams = useCallback(() => {
     const params = {};
-    if (searchQuery.trim()) params.search = searchQuery.trim();
+    if (searchQuery.trim()) {
+      params.search = searchQuery.trim();
+      params.search_by = searchBy;
+    }
     if (reasonFilter) params.reason = reasonFilter;
     if (staffFilter) params.staff = staffFilter;
     if (filterStoreId) params.store = filterStoreId;
@@ -163,7 +181,7 @@ export default function AuditLogSection({
       }
     }
     return params;
-  }, [searchQuery, reasonFilter, staffFilter, filterStoreId, timelineRange]);
+  }, [searchQuery, searchBy, reasonFilter, staffFilter, filterStoreId, timelineRange]);
 
   const loadMovements = useCallback(async (targetPage = auditPage) => {
     setLoading(true);
@@ -623,50 +641,86 @@ export default function AuditLogSection({
           zIndex: 10,
         }}
       >
-        {/* Search */}
-        <div className="audit-search-wrap" style={{ position: 'relative', flex: '1 1 240px', minWidth: '200px' }}>
-          <Search
-            size={16}
-            style={{
-              position: 'absolute',
-              left: '12px',
-              top: '50%',
-              transform: 'translateY(-50%)',
-              color: 'var(--text-muted)',
-            }}
-          />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by product name, UID/barcode, note..."
-            className="form-input audit-search-input"
-            style={{
-              paddingLeft: '36px',
-              paddingRight: searchQuery ? '32px' : '12px',
-              fontSize: '0.86rem',
-              height: '38px',
-              width: '100%',
-            }}
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
+        {/* Search Input + Search Scope Dropdown */}
+        <div
+          className="audit-search-group"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            flex: '2 1 360px',
+            minWidth: '280px',
+          }}
+        >
+          <div className="audit-search-wrap" style={{ position: 'relative', flex: '1 1 240px', minWidth: '200px' }}>
+            <Search
+              size={16}
               style={{
                 position: 'absolute',
-                right: '10px',
+                left: '12px',
                 top: '50%',
                 transform: 'translateY(-50%)',
-                background: 'none',
-                border: 'none',
                 color: 'var(--text-muted)',
-                cursor: 'pointer',
               }}
-            >
-              ✕
-            </button>
-          )}
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                (AUDIT_SEARCH_SCOPES.find((opt) => opt.value === searchBy) || AUDIT_SEARCH_SCOPES[0]).placeholder
+              }
+              className="form-input audit-search-input"
+              style={{
+                paddingLeft: '36px',
+                paddingRight: searchQuery ? '32px' : '12px',
+                fontSize: '0.86rem',
+                height: '38px',
+                width: '100%',
+              }}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                style={{
+                  position: 'absolute',
+                  right: '10px',
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  background: 'none',
+                  border: 'none',
+                  color: 'var(--text-muted)',
+                  cursor: 'pointer',
+                }}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          <select
+            value={searchBy}
+            onChange={(e) => setSearchBy(e.target.value)}
+            className="form-select audit-filter-select"
+            aria-label="Search field"
+            style={{
+              height: '38px',
+              fontSize: '0.8rem',
+              fontWeight: 600,
+              width: '132px',
+              minWidth: '115px',
+              padding: '0 8px',
+              flexShrink: 0,
+            }}
+            title="Choose what the Audit Log search bar searches in"
+          >
+            {AUDIT_SEARCH_SCOPES.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         {/* Reason Filter */}

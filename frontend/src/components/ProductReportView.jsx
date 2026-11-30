@@ -1212,7 +1212,7 @@ export default function ProductReportView({
                 <thead>
                   <tr
                     style={{
-                      backgroundColor: 'rgba(15, 23, 42, 0.6)',
+                      backgroundColor: 'var(--bg-surface-hover, rgba(148, 163, 184, 0.12))',
                       borderBottom: '1px solid var(--border-subtle, rgba(255, 255, 255, 0.1))',
                       color: 'var(--text-secondary, #94A3B8)',
                       fontWeight: 700,
