@@ -113,3 +113,56 @@ class DesignVariantTests(TestCase):
         line = sale_order.items.first()
         self.assertEqual(line.variant_name, "Spider-Man")
         self.assertEqual(line.variant.id, spidey.id)
+
+    def test_exclusive_design_variant_patch_endpoint(self):
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        from rest_framework import status
+        from inventory.models import StockMovement
+
+        User = get_user_model()
+        user = User.objects.create_superuser('var_admin', 'var_admin@example.com', 'pass123')
+        client = APIClient()
+        client.force_authenticate(user=user)
+
+        payload = {
+            'store': self.store.id,
+            'name': "Color Box KE242",
+            'cost_price': '383.00',
+            'selling_price': '499.00',
+            'has_variants': True,
+            'initial_quantity': 10,
+            'variants': [
+                {'name': 'Red', 'quantity': 4},
+                {'name': 'Blue', 'quantity': 6},
+            ]
+        }
+        serializer = ItemCreateUpdateSerializer(data=payload)
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        item = serializer.save()
+
+        red = item.design_variants.get(name='Red')
+        blue = item.design_variants.get(name='Blue')
+
+        resp = client.patch(
+            f'/api/inventory/items/{item.id}/design-variants/{red.id}/',
+            {'name': 'Crimson Red', 'quantity': 7},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        red.refresh_from_db()
+        blue.refresh_from_db()
+        item.refresh_from_db()
+
+        self.assertEqual(red.name, 'Crimson Red')
+        self.assertEqual(red.quantity, 7)
+        self.assertEqual(blue.name, 'Blue')
+        self.assertEqual(blue.quantity, 6)
+        self.assertEqual(item.quantity, 13)
+        self.assertEqual(item.selling_price, Decimal('499.00'))
+
+        # Verify immutable StockMovement ledger logged +3 delta
+        mv = StockMovement.objects.filter(item=item, reason=StockMovement.REASON_MANUAL_ADJUSTMENT).last()
+        self.assertIsNotNone(mv)
+        self.assertEqual(mv.change, 3)

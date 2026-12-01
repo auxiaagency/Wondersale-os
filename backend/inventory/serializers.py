@@ -1244,23 +1244,34 @@ class ItemCreateUpdateSerializer(serializers.ModelSerializer):
             var_qty_sum = sum(int(v.get('quantity') or 0) for v in variants_data)
             target_quantity = var_qty_sum
 
-            # Upsert variants
+            # Upsert variants (match by id first so renames preserve variant identity)
             keep_ids = []
             for idx, v in enumerate(variants_data):
+                v_id = v.get('id')
                 v_name = (v.get('name') or f"Variant {idx+1}").strip()
                 v_qty = max(0, int(v.get('quantity') or 0))
                 v_img_id = v.get('image_id') or v.get('image')
                 img_obj = ItemImage.objects.filter(id=v_img_id, item=instance).first() if v_img_id else None
 
-                variant_obj, _ = ItemVariant.objects.update_or_create(
-                    item=instance,
-                    name=v_name,
-                    defaults={
-                        'quantity': v_qty,
-                        'image': img_obj,
-                        'order': idx,
-                    }
-                )
+                variant_obj = None
+                if v_id:
+                    variant_obj = ItemVariant.objects.filter(id=v_id, item=instance).first()
+                if variant_obj is not None:
+                    variant_obj.name = v_name
+                    variant_obj.quantity = v_qty
+                    variant_obj.image = img_obj
+                    variant_obj.order = idx
+                    variant_obj.save(update_fields=['name', 'quantity', 'image', 'order', 'updated_at'])
+                else:
+                    variant_obj, _ = ItemVariant.objects.update_or_create(
+                        item=instance,
+                        name=v_name,
+                        defaults={
+                            'quantity': v_qty,
+                            'image': img_obj,
+                            'order': idx,
+                        }
+                    )
                 keep_ids.append(variant_obj.id)
             # Remove any variants not in updated payload
             instance.design_variants.exclude(id__in=keep_ids).delete()

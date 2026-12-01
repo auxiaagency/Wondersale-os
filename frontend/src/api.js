@@ -1030,6 +1030,19 @@ export async function deleteItemImage(imageId) {
   return true;
 }
 
+export async function updateItemDesignVariant(itemId, variantId, payload) {
+  const res = await fetch(`${API_BASE}/items/${itemId}/design-variants/${variantId}/`, {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || err.detail || 'Failed to update product variant');
+  }
+  return res.json();
+}
+
 export async function fetchStockMovements(id, params = {}) {
   const query = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {

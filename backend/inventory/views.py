@@ -1313,6 +1313,84 @@ class ItemViewSet(viewsets.ModelViewSet):
             'movement': StockMovementSerializer(movement).data
         })
 
+    @action(detail=True, methods=['patch'], url_path=r'design-variants/(?P<variant_id>\d+)')
+    def update_design_variant(self, request, pk=None, variant_id=None):
+        """
+        Update a single ItemVariant (name, quantity, image_id) exclusively without
+        altering other variants or shared parent product fields.
+        """
+        from .serializers import ItemVariantSerializer
+
+        item = self.get_object()
+        variant = ItemVariant.objects.filter(id=variant_id, item=item).first()
+        if not variant:
+            return Response({'error': 'Design variant not found for this product.'}, status=status.HTTP_404_NOT_FOUND)
+
+        staff = get_current_staff(request)
+        data = request.data or {}
+
+        with transaction.atomic():
+            update_fields = []
+            old_name = variant.name
+            old_qty = variant.quantity
+
+            if 'name' in data:
+                new_name = str(data.get('name') or '').strip()
+                if not new_name:
+                    return Response({'error': 'Variant name cannot be empty.'}, status=status.HTTP_400_BAD_REQUEST)
+                if item.design_variants.filter(name__iexact=new_name).exclude(id=variant.id).exists():
+                    return Response({'error': f'Variant "{new_name}" already exists on this product.'}, status=status.HTTP_400_BAD_REQUEST)
+                if new_name != variant.name:
+                    variant.name = new_name
+                    update_fields.append('name')
+
+            if 'image_id' in data:
+                raw_img_id = data.get('image_id')
+                if raw_img_id in (None, ''):
+                    if variant.image_id is not None:
+                        variant.image = None
+                        update_fields.append('image')
+                else:
+                    try:
+                        img_obj = ItemImage.objects.filter(id=int(raw_img_id), item=item).first()
+                    except (TypeError, ValueError):
+                        img_obj = None
+                    if not img_obj:
+                        return Response({'error': 'Selected image does not belong to this product.'}, status=status.HTTP_400_BAD_REQUEST)
+                    if variant.image_id != img_obj.id:
+                        variant.image = img_obj
+                        update_fields.append('image')
+
+            if 'quantity' in data and data.get('quantity') not in (None, ''):
+                try:
+                    new_qty = int(data.get('quantity'))
+                except (TypeError, ValueError):
+                    return Response({'error': 'Variant quantity must be a whole number.'}, status=status.HTTP_400_BAD_REQUEST)
+                if new_qty < 0:
+                    return Response({'error': 'Variant quantity cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST)
+
+                if new_qty != old_qty:
+                    delta = new_qty - old_qty
+                    variant.quantity = new_qty
+                    update_fields.append('quantity')
+                    adjust_stock(
+                        item=item,
+                        change=delta,
+                        reason=StockMovement.REASON_MANUAL_ADJUSTMENT,
+                        note=f"Inline variant edit [{variant.name or old_name}: {old_qty} → {new_qty}]",
+                        performed_by=staff,
+                    )
+
+            if update_fields:
+                update_fields.append('updated_at')
+                variant.save(update_fields=update_fields)
+
+        item.refresh_from_db()
+        return Response({
+            'variant': ItemVariantSerializer(variant, context={'request': request}).data,
+            'item': ItemSerializer(item, context={'request': request}).data,
+        })
+
     @action(detail=True, methods=['get'], url_path='barcode')
     def barcode_action(self, request, pk=None):
         """Generates and serves a Code128 barcode image (PNG) for printing/display."""

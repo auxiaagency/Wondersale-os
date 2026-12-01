@@ -43,7 +43,7 @@ import {
   Palette,
   Tag,
 } from 'lucide-react';
-import { updateItem, deleteItem, bulkAIGenerateDescriptions } from '../api';
+import { updateItem, updateItemDesignVariant, deleteItem, bulkAIGenerateDescriptions } from '../api';
 import { SkeletonInventoryRows } from './Skeleton';
 import SubcategoryPickerPopover from './SubcategoryPickerPopover';
 import SubcategoryViewerDropdown, { SubcategoriesBadgeList } from './SubcategoryViewerDropdown';
@@ -226,6 +226,8 @@ export default function ItemTable({
   // Variant Family folder/tree expansion state & active variant per group
   const [expandedVariantGroups, setExpandedVariantGroups] = useState({});
   const [activeVariantIdByGroup, setActiveVariantIdByGroup] = useState({});
+  // Exclusive Design Variant selection per item in Edit Mode ({ [itemId]: '' | variantId })
+  const [activeDesignVariantByItem, setActiveDesignVariantByItem] = useState({});
 
   const searchInputRef = useRef(null);
 
@@ -605,40 +607,66 @@ export default function ItemTable({
     }
   };
 
+  // Map of all known items (top-level + nested sibling variants) for Edit Mode switching & saving
+  const allKnownItemsById = useMemo(() => {
+    const map = new Map();
+    (items || []).forEach((it) => {
+      map.set(it.id, it);
+      if (Array.isArray(it.sibling_variants)) {
+        it.sibling_variants.forEach((sv) => {
+          if (!map.has(sv.id)) {
+            map.set(sv.id, { ...it, ...sv });
+          }
+        });
+      }
+    });
+    return map;
+  }, [items]);
+
+  const buildInitialEditRow = (item) => ({
+    name: item.name || '',
+    cost_price: item.cost_price || '',
+    selling_price: item.selling_price || '',
+    mrp: item.mrp !== null && item.mrp !== undefined ? item.mrp : '',
+    section_id: isSectionRestricted && currentUser?.section ? String(currentUser.section) : (item.section ? (typeof item.section === 'object' ? item.section.id : item.section) : (item.section_details?.id || '')),
+    expiry_date: item.expiry_date || '',
+    weight: item.weight || '',
+    length: item.length !== null && item.length !== undefined ? item.length : '',
+    width: item.width !== null && item.width !== undefined ? item.width : '',
+    height: item.height !== null && item.height !== undefined ? item.height : '',
+    description: item.description || '',
+    supplier_id: item.supplier ? (typeof item.supplier === 'object' ? item.supplier.id : item.supplier) : '',
+    hsn_code_id: item.hsn_code ? (typeof item.hsn_code === 'object' ? item.hsn_code.id : item.hsn_code) : (item.hsn_code_id || ''),
+    subcategory_ids: (item.subcategories || []).map((sc) => sc.id || sc),
+    primary_subcategory_id:
+      item.primary_subcategory?.id ||
+      item.primary_subcategory_id ||
+      (item.subcategories?.[0]?.id || item.subcategories?.[0] || null),
+    design_variants: (item.design_variants || []).map((v) => ({
+      id: v.id,
+      name: v.name || '',
+      quantity: v.quantity ?? 0,
+      image_id: v.image_id ?? v.image ?? null,
+      image_url: v.image_url || null,
+    })),
+  });
+
   // Synchronize initial editBuffer when items change or edit mode opens
   useEffect(() => {
     if (isEditMode) {
       const initial = {};
-      items.forEach((item) => {
-        initial[item.id] = {
-          name: item.name || '',
-          cost_price: item.cost_price || '',
-          selling_price: item.selling_price || '',
-          mrp: item.mrp !== null && item.mrp !== undefined ? item.mrp : '',
-          section_id: isSectionRestricted && currentUser?.section ? String(currentUser.section) : (item.section ? (typeof item.section === 'object' ? item.section.id : item.section) : (item.section_details?.id || '')),
-          expiry_date: item.expiry_date || '',
-          weight: item.weight || '',
-          length: item.length !== null && item.length !== undefined ? item.length : '',
-          width: item.width !== null && item.width !== undefined ? item.width : '',
-          height: item.height !== null && item.height !== undefined ? item.height : '',
-          description: item.description || '',
-          supplier_id: item.supplier ? (typeof item.supplier === 'object' ? item.supplier.id : item.supplier) : '',
-          hsn_code_id: item.hsn_code ? (typeof item.hsn_code === 'object' ? item.hsn_code.id : item.hsn_code) : (item.hsn_code_id || ''),
-          subcategory_ids: (item.subcategories || []).map((sc) => sc.id),
-          primary_subcategory_id:
-            item.primary_subcategory?.id ||
-            item.primary_subcategory_id ||
-            (item.subcategories?.[0]?.id || null),
-        };
+      allKnownItemsById.forEach((item, id) => {
+        initial[id] = buildInitialEditRow(item);
       });
       setEditBuffer(initial);
     } else {
       setSelectedItemIds([]);
       setDirtyItemIds(new Set());
       setEditBuffer({});
+      setActiveDesignVariantByItem({});
       setSubcatPickerAnchor(null);
     }
-  }, [isEditMode, items]);
+  }, [isEditMode, allKnownItemsById]);
 
   // Effective filter values (bridge between tri-state props and legacy boolean props)
   const effectiveImageFilter = hasImageFilter || (hasNoImageFilter ? 'no_image' : '');
@@ -1054,6 +1082,35 @@ export default function ItemTable({
     }));
   };
 
+  const handleDesignVariantFieldChange = (itemId, variantId, field, value) => {
+    setDirtyItemIds((prev) => {
+      const next = new Set(prev);
+      next.add(itemId);
+      return next;
+    });
+    const sourceItem = allKnownItemsById.get(itemId);
+    setEditBuffer((prev) => {
+      const currentRow = prev[itemId] || (sourceItem ? buildInitialEditRow(sourceItem) : {});
+      const currentVars = currentRow.design_variants || [];
+      const updatedVars = currentVars.map((v) => {
+        if (String(v.id) !== String(variantId)) return v;
+        const nextVar = { ...v, [field]: value };
+        if (field === 'image_id') {
+          const matchedImg = (sourceItem?.images || []).find((im) => String(im.id) === String(value));
+          nextVar.image_url = matchedImg ? matchedImg.image_url : null;
+        }
+        return nextVar;
+      });
+      return {
+        ...prev,
+        [itemId]: {
+          ...currentRow,
+          design_variants: updatedVars,
+        },
+      };
+    });
+  };
+
   const toggleSubcategory = (itemId, subcatId) => {
     setDirtyItemIds((prev) => {
       const next = new Set(prev);
@@ -1294,6 +1351,34 @@ export default function ItemTable({
     return false;
   };
 
+  const getDesignVariantDiffs = (original, edited) => {
+    const origVars = original?.design_variants || [];
+    const editVars = edited?.design_variants || [];
+    const diffs = [];
+    for (const ev of editVars) {
+      const ov = origVars.find((v) => String(v.id) === String(ev.id));
+      if (!ov) continue;
+      const patch = {};
+      if (String(ev.name || '').trim() !== String(ov.name || '').trim()) {
+        patch.name = String(ev.name || '').trim();
+      }
+      const evQty = ev.quantity === '' ? 0 : parseInt(ev.quantity, 10);
+      const ovQty = parseInt(ov.quantity ?? 0, 10);
+      if (!isNaN(evQty) && evQty !== ovQty) {
+        patch.quantity = evQty;
+      }
+      const evImg = ev.image_id ? String(ev.image_id) : '';
+      const ovImg = (ov.image_id ?? ov.image) ? String(ov.image_id ?? ov.image) : '';
+      if (evImg !== ovImg) {
+        patch.image_id = evImg ? Number(evImg) : null;
+      }
+      if (Object.keys(patch).length > 0) {
+        diffs.push({ id: ev.id, payload: patch });
+      }
+    }
+    return diffs;
+  };
+
   const executeCommitAllEdits = async (itemsToSave) => {
     setSavingEdits(true);
     setError('');
@@ -1301,12 +1386,24 @@ export default function ItemTable({
       const BATCH_SIZE = 5;
       for (let i = 0; i < itemsToSave.length; i += BATCH_SIZE) {
         const batch = itemsToSave.slice(i, i + BATCH_SIZE);
-        await Promise.all(batch.map(({ id, payload }) => updateItem(id, payload)));
+        await Promise.all(
+          batch.map(async ({ id, payload, hasMainChanges, variantDiffs }) => {
+            if (hasMainChanges) {
+              await updateItem(id, payload);
+            }
+            if (Array.isArray(variantDiffs) && variantDiffs.length > 0) {
+              for (const vd of variantDiffs) {
+                await updateItemDesignVariant(id, vd.id, vd.payload);
+              }
+            }
+          })
+        );
       }
 
       showFeedback(`Saved changes for ${itemsToSave.length} product(s) successfully.`);
       setIsEditMode(false);
       setDirtyItemIds(new Set());
+      setActiveDesignVariantByItem({});
       setDealPriceConfirmBatch(null);
       onItemsChanged?.();
     } catch (err) {
@@ -1324,11 +1421,13 @@ export default function ItemTable({
       const itemsToSave = [];
       const dealConflicts = [];
 
-      for (const item of items) {
-        const edited = editBuffer[item.id];
-        if (!edited) continue;
-        const isDirty = dirtyItemIds.has(item.id);
-        if (isDirty || hasItemChanged(item, edited)) {
+      for (const [idStr, edited] of Object.entries(editBuffer)) {
+        const item = allKnownItemsById.get(Number(idStr)) || allKnownItemsById.get(idStr);
+        if (!item || !edited) continue;
+
+        const hasMainChanges = hasItemChanged(item, edited);
+        const variantDiffs = getDesignVariantDiffs(item, edited);
+        if (hasMainChanges || variantDiffs.length > 0) {
           const payload = {
             name: edited.name.trim(),
             cost_price: edited.cost_price,
@@ -1346,10 +1445,10 @@ export default function ItemTable({
             subcategories: edited.subcategory_ids,
             primary_subcategory: edited.primary_subcategory_id || null,
           };
-          itemsToSave.push({ id: item.id, payload });
+          itemsToSave.push({ id: item.id, payload, hasMainChanges, variantDiffs });
 
           // Check if this item has an active deal and price changed from original standard price
-          if (item?.active_deal) {
+          if (hasMainChanges && item?.active_deal) {
             const origSell = parseFloat(item.active_deal.original_selling_price);
             const origMrp = item.active_deal.original_mrp ? parseFloat(item.active_deal.original_mrp) : null;
             const newSell = parseFloat(edited.selling_price);
@@ -2875,7 +2974,15 @@ export default function ItemTable({
                     height: item.height,
                     description: item.description,
                     subcategory_ids: (item.subcategories || []).map((sc) => sc.id),
+                    design_variants: item.design_variants || [],
                   };
+                  const editedDesignVars = edited.design_variants || item.design_variants || [];
+                  const isDesignVariantItem = Boolean(item.has_variants && editedDesignVars.length > 0);
+                  const selectedDesignVarId = isEditMode ? (activeDesignVariantByItem[item.id] || '') : '';
+                  const selectedDesignVar = selectedDesignVarId
+                    ? editedDesignVars.find((v) => String(v.id) === String(selectedDesignVarId)) || null
+                    : null;
+                  const isExclusiveDesignVarMode = Boolean(isEditMode && selectedDesignVar);
 
                   const costForMargin = isEditMode ? edited.cost_price : item.cost_price;
                   const sellingForMargin = isEditMode ? edited.selling_price : item.selling_price;
@@ -2964,7 +3071,10 @@ export default function ItemTable({
                             const imgCount = imagesList.length;
                             const curIdx = imgCount > 0 ? ((activeImageIndexByItem[item.id] || 0) % imgCount + imgCount) % imgCount : 0;
                             const curImgObj = imagesList[curIdx];
-                            const currentSrc = curImgObj?.image_url || curImgObj?.image || item.primary_image_url || null;
+                            const variantImgUrl = isExclusiveDesignVarMode
+                              ? (selectedDesignVar.image_url || imagesList.find((im) => String(im.id) === String(selectedDesignVar.image_id))?.image_url || null)
+                              : null;
+                            const currentSrc = variantImgUrl || curImgObj?.image_url || curImgObj?.image || item.primary_image_url || null;
 
                             const dVariants = item.design_variants || [];
                             const hasDesignVars = Boolean(item.has_variants && dVariants.length > 0);
@@ -3057,8 +3167,34 @@ export default function ItemTable({
                                   )}
                                 </div>
 
-                                {/* Colour / Design Indicator Pill Below Photo */}
-                                {hasDesignVars && (
+                                {/* Colour / Design Indicator Pill or Variant Photo Picker */}
+                                {isExclusiveDesignVarMode && imagesList.length > 0 ? (
+                                  <select
+                                    value={selectedDesignVar.image_id || ''}
+                                    onChange={(e) => handleDesignVariantFieldChange(item.id, selectedDesignVar.id, 'image_id', e.target.value ? Number(e.target.value) : null)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    style={{
+                                      marginTop: '3px',
+                                      width: '48px',
+                                      height: '18px',
+                                      fontSize: '0.58rem',
+                                      padding: '0 2px',
+                                      borderRadius: '4px',
+                                      background: 'var(--bg-surface)',
+                                      color: 'var(--text-primary)',
+                                      border: '1px solid var(--border-subtle)',
+                                      cursor: 'pointer',
+                                    }}
+                                    title={`Assign photo for variant "${selectedDesignVar.name}"`}
+                                  >
+                                    <option value="">Auto</option>
+                                    {imagesList.map((im, idx) => (
+                                      <option key={im.id} value={im.id}>
+                                        #{idx + 1}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : hasDesignVars && (
                                   <div
                                     style={{
                                       marginTop: '3px',
@@ -3104,14 +3240,123 @@ export default function ItemTable({
                         {/* 2. Product Details */}
                         <td className="inv-cell-details" style={{ padding: '6px 8px 3px', maxWidth: '200px' }}>
                           {isEditMode ? (
-                            <input
-                              type="text"
-                              value={edited.name}
-                              onChange={(e) => handleFieldChange(item.id, 'name', e.target.value)}
-                              className="form-input inv-edit-name-input"
-                              style={{ height: '26px', fontSize: '0.80rem', padding: '2px 6px', width: '100%' }}
-                              required
-                            />
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }} onClick={(e) => e.stopPropagation()}>
+                              {isExclusiveDesignVarMode ? (
+                                <>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '125px' }} title={item.name}>
+                                      {item.name}
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontSize: '0.58rem',
+                                        fontWeight: 700,
+                                        padding: '0 4px',
+                                        borderRadius: '3px',
+                                        background: 'rgba(168, 85, 247, 0.16)',
+                                        color: '#a855f7',
+                                        border: '1px solid rgba(168, 85, 247, 0.35)',
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      VARIANT
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="text"
+                                    value={selectedDesignVar.name}
+                                    onChange={(e) => handleDesignVariantFieldChange(item.id, selectedDesignVar.id, 'name', e.target.value)}
+                                    placeholder="Variant name *"
+                                    className="form-input inv-edit-name-input"
+                                    style={{ height: '26px', fontSize: '0.80rem', padding: '2px 6px', width: '100%', borderColor: 'rgba(168, 85, 247, 0.5)' }}
+                                    required
+                                  />
+                                </>
+                              ) : (
+                                <input
+                                  type="text"
+                                  value={edited.name}
+                                  onChange={(e) => handleFieldChange(item.id, 'name', e.target.value)}
+                                  className="form-input inv-edit-name-input"
+                                  style={{ height: '26px', fontSize: '0.80rem', padding: '2px 6px', width: '100%' }}
+                                  required
+                                />
+                              )}
+
+                              {isDesignVariantItem && (
+                                <select
+                                  value={selectedDesignVarId}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setActiveDesignVariantByItem((prev) => ({
+                                      ...prev,
+                                      [item.id]: val ? Number(val) : '',
+                                    }));
+                                  }}
+                                  className="form-select"
+                                  style={{
+                                    height: '22px',
+                                    fontSize: '0.69rem',
+                                    fontWeight: 600,
+                                    padding: '0 6px',
+                                    borderRadius: 'var(--radius-xs)',
+                                    background: isExclusiveDesignVarMode ? 'rgba(168, 85, 247, 0.1)' : 'var(--bg-surface-hover)',
+                                    border: isExclusiveDesignVarMode ? '1px solid rgba(168, 85, 247, 0.45)' : '1px solid var(--border-subtle)',
+                                    color: 'var(--text-primary)',
+                                    cursor: 'pointer',
+                                    width: '100%',
+                                  }}
+                                  title="Select a single variant to edit exclusively"
+                                >
+                                  <option value="">Main Product ({editedDesignVars.length} Variants)</option>
+                                  {editedDesignVars.map((v) => (
+                                    <option key={v.id} value={v.id}>
+                                      {v.name} ({v.quantity} pcs)
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+
+                              {item._isVariantGroupParent && (
+                                <select
+                                  value={item.id}
+                                  onChange={(e) => {
+                                    const newId = Number(e.target.value);
+                                    const targetSib = (item._groupItems || []).find((s) => s.id === newId);
+                                    if (targetSib && !editBuffer[newId]) {
+                                      setEditBuffer((prev) => ({
+                                        ...prev,
+                                        [newId]: buildInitialEditRow(targetSib),
+                                      }));
+                                    }
+                                    setActiveVariantIdByGroup((prev) => ({
+                                      ...prev,
+                                      [item._variantGroupId]: newId,
+                                    }));
+                                  }}
+                                  className="form-select"
+                                  style={{
+                                    height: '22px',
+                                    fontSize: '0.69rem',
+                                    fontWeight: 600,
+                                    padding: '0 6px',
+                                    borderRadius: 'var(--radius-xs)',
+                                    background: 'var(--bg-surface-hover)',
+                                    border: '1px solid var(--border-subtle)',
+                                    color: 'var(--text-primary)',
+                                    cursor: 'pointer',
+                                    width: '100%',
+                                  }}
+                                  title="Switch which variant to edit exclusively"
+                                >
+                                  {(item._groupItems || []).map((sib) => (
+                                    <option key={sib.id} value={sib.id}>
+                                      {sib.variant_name || (sib.is_master_variant ? 'Original' : `Batch ${sib.uid}`)} ({sib.uid})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
                           ) : (
                             <div>
                               <div
@@ -3412,33 +3657,54 @@ export default function ItemTable({
                           )}
                         </td>
 
-                        {/* 6. Stock Level (Protected Immutable Ledger Adjustment Button in Edit Mode) */}
+                        {/* 6. Stock Level (Protected Immutable Ledger Adjustment Button or Exclusive Variant Stock Input) */}
                         <td className="inv-cell-stock" style={{ padding: '14px 8px 8px', whiteSpace: 'nowrap' }}>
                           {isEditMode ? (
-                            <button
-                              type="button"
-                              onClick={() => onQuickAdjust && onQuickAdjust(item)}
-                              className="btn btn-secondary btn-sm inv-edit-stock-btn"
-                              style={{
-                                padding: '3px 8px',
-                                fontSize: '0.74rem',
-                                height: '26px',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                borderRadius: 'var(--radius-pill)',
-                                border: '1px solid var(--border-focus)',
-                                background: 'rgba(239, 68, 68, 0.08)',
-                                color: 'var(--brand-primary)',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                                whiteSpace: 'nowrap',
-                              }}
-                              title="Open Stock Adjustment Menu"
-                            >
-                              <ArrowUpDown size={11} />
-                              <span>Adjust ({item.quantity})</span>
-                            </button>
+                            isExclusiveDesignVarMode ? (
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                value={selectedDesignVar.quantity}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  handleDesignVariantFieldChange(
+                                    item.id,
+                                    selectedDesignVar.id,
+                                    'quantity',
+                                    raw === '' ? '' : Math.max(0, parseInt(raw, 10) || 0)
+                                  );
+                                }}
+                                className="form-input mono"
+                                style={{ height: '28px', fontSize: '0.8rem', padding: '2px 6px', width: '74px', borderColor: 'rgba(168, 85, 247, 0.5)' }}
+                                title={`Edit stock strictly for "${selectedDesignVar.name}"`}
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => onQuickAdjust && onQuickAdjust(item)}
+                                className="btn btn-secondary btn-sm inv-edit-stock-btn"
+                                style={{
+                                  padding: '3px 8px',
+                                  fontSize: '0.74rem',
+                                  height: '26px',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  borderRadius: 'var(--radius-pill)',
+                                  border: '1px solid var(--border-focus)',
+                                  background: 'rgba(239, 68, 68, 0.08)',
+                                  color: 'var(--brand-primary)',
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title="Open Stock Adjustment Menu"
+                              >
+                                <ArrowUpDown size={11} />
+                                <span>Adjust ({item.quantity})</span>
+                              </button>
+                            )
                           ) : (
                             getStockBadge(item.quantity)
                           )}
@@ -3453,9 +3719,11 @@ export default function ItemTable({
                                 type="number"
                                 step="0.01"
                                 value={edited.cost_price}
+                                disabled={isExclusiveDesignVarMode}
+                                title={isExclusiveDesignVarMode ? "Shared SKU price — select 'Main Product' to edit" : undefined}
                                 onChange={(e) => handleFieldChange(item.id, 'cost_price', e.target.value)}
                                 className="form-input mono inv-edit-cost-input"
-                                style={{ height: '28px', fontSize: '0.8rem', padding: '2px 4px', width: '70px' }}
+                                style={{ height: '28px', fontSize: '0.8rem', padding: '2px 4px', width: '70px', opacity: isExclusiveDesignVarMode ? 0.5 : 1 }}
                               />
                             </div>
                           ) : (
@@ -3474,9 +3742,11 @@ export default function ItemTable({
                                 type="number"
                                 step="0.01"
                                 value={edited.selling_price}
+                                disabled={isExclusiveDesignVarMode}
+                                title={isExclusiveDesignVarMode ? "Shared SKU price — select 'Main Product' to edit" : undefined}
                                 onChange={(e) => handleFieldChange(item.id, 'selling_price', e.target.value)}
                                 className="form-input mono inv-edit-selling-input"
-                                style={{ height: '28px', fontSize: '0.82rem', padding: '2px 4px', width: '75px', fontWeight: 700 }}
+                                style={{ height: '28px', fontSize: '0.82rem', padding: '2px 4px', width: '75px', fontWeight: 700, opacity: isExclusiveDesignVarMode ? 0.5 : 1 }}
                               />
                             </div>
                           ) : (
@@ -3496,9 +3766,11 @@ export default function ItemTable({
                                 step="0.01"
                                 value={edited.mrp || ''}
                                 placeholder="Auto"
+                                disabled={isExclusiveDesignVarMode}
+                                title={isExclusiveDesignVarMode ? "Shared SKU price — select 'Main Product' to edit" : undefined}
                                 onChange={(e) => handleFieldChange(item.id, 'mrp', e.target.value)}
                                 className="form-input mono inv-edit-mrp-input"
-                                style={{ height: '28px', fontSize: '0.78rem', padding: '2px 4px', width: '70px' }}
+                                style={{ height: '28px', fontSize: '0.78rem', padding: '2px 4px', width: '70px', opacity: isExclusiveDesignVarMode ? 0.5 : 1 }}
                               />
                             </div>
                           ) : (
