@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Calendar, Clock, ChevronRight, RotateCcw, TrendingUp, Info, BarChart2 } from 'lucide-react';
-import TimelineRangeSelector, { filterTimelineSeries } from './TimelineRangeSelector';
+import TimelineRangeSelector, { filterTimelineSeries, formatDateYMD, MONTH_ABBR } from './TimelineRangeSelector';
 import { calculatePointChange, getPointDisplayLabel, getPointFullLabel } from '../utils/chartChangeHelper';
 
 export { calculatePointChange, getPointDisplayLabel, getPointFullLabel };
@@ -217,7 +217,7 @@ export default function GlowCurveChart({
             xAxisGrouping: xAxisGrouping === 'day' ? 'month' : xAxisGrouping,
           });
 
-      const startMonthLabel = selectedYear === minYear ? MONTH_ABBR[minMonthIdx] : 'Jan';
+      const startMonthLabel = selectedYear === minYear ? (MONTH_ABBR[minMonthIdx] || 'Jan') : 'Jan';
       return {
         activeDataset: formatted,
         activeXKey: 'plotLabel',

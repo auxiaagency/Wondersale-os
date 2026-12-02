@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { formatIndianCurrencyCompact } from './GlowCurveChart';
 import { Calendar, Clock, BarChart2, TrendingUp, Info } from 'lucide-react';
-import TimelineRangeSelector, { filterTimelineSeries } from './TimelineRangeSelector';
+import TimelineRangeSelector, { filterTimelineSeries, formatDateYMD } from './TimelineRangeSelector';
 import { isStakeholdersEnabled, onStakeholdersSettingChange } from '../utils/stakeholdersSettings';
 
 const PERIOD_LEVELS = ['year', 'month', 'week', 'day'];

@@ -78,6 +78,7 @@ export default function SalesInvoicesLedgerView({
   timelineRange = null,
   onTimelineRangeChange = null,
   minDate = '2026-09-04',
+  showNotification = null,
 }) {
   const showBranchColumn = isCombined || activeStoreId === 'all' || activeStoreId.includes(',') || (stores && stores.length > 1);
 
