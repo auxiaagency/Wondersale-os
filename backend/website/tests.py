@@ -1,11 +1,23 @@
 from decimal import Decimal
-from django.test import TestCase
+import os
+from unittest.mock import patch, MagicMock
+import requests
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework import status
 
 from inventory.models import Store, Category, SubCategory, Item
-from website.models import Customer, CustomerOTP, WebsiteOrder, WebsiteOrderItem
+from website.models import (
+    Customer,
+    CustomerOTP,
+    CustomerSession,
+    OTPRateLimitBucket,
+    WebsiteOrder,
+    WebsiteOrderItem,
+    compute_otp_hmac,
+)
+from website.views import get_authenticated_customer
 
 
 class WebsiteAPITests(TestCase):
@@ -66,22 +78,277 @@ class WebsiteAPITests(TestCase):
         self.assertEqual(response.data[0]['items_count'], 1)
 
     def test_otp_flow_and_customer_auth(self):
-        # 1. Request OTP
-        req_res = self.client.post('/api/website/auth/otp/request/', {'mobile': '9876543210'})
+        mock_res = MagicMock()
+        mock_res.status_code = 200
+        mock_res.json.return_value = {'messages': [{'id': 'wamid.test_123'}]}
+
+        with patch.dict(os.environ, {
+            'META_WHATSAPP_PHONE_NUMBER_ID': '123456789',
+            'META_WHATSAPP_ACCESS_TOKEN': 'test_token',
+            'META_GRAPH_API_VERSION': 'v26.0',
+            'META_WHATSAPP_OTP_TEMPLATE_NAME': 'wondersale_otp_login',
+            'META_WHATSAPP_OTP_TEMPLATE_LANG': 'en_US',
+        }):
+            with patch('inventory.whatsapp_service.requests.post', return_value=mock_res) as mock_post:
+                with patch('website.views.secrets.randbelow', return_value=482910):
+                    req_res = self.client.post('/api/website/auth/otp/request/', {'mobile': '9876543210'})
+
         self.assertEqual(req_res.status_code, status.HTTP_200_OK)
         self.assertEqual(req_res.data['mobile'], '9876543210')
+        self.assertEqual(req_res.data['channel'], 'whatsapp')
+        self.assertNotIn('dev_otp', req_res.data)
 
-        # 2. Verify OTP
-        ver_res = self.client.post('/api/website/auth/otp/verify/', {
+        # Verify Graph API v26.0 payload & HMAC storage
+        call_args = mock_post.call_args
+        self.assertIn('https://graph.facebook.com/v26.0/123456789/messages', call_args.args[0])
+        sent_payload = call_args.kwargs['json']
+        self.assertEqual(sent_payload['template']['name'], 'wondersale_otp_login')
+        self.assertEqual(sent_payload['message_send_ttl_seconds'], 300)
+        self.assertEqual(sent_payload['template']['components'][0]['parameters'][0]['text'], '482910')
+        self.assertEqual(sent_payload['template']['components'][1]['parameters'][0]['text'], '482910')
+
+        otp_row = CustomerOTP.objects.get(mobile='9876543210')
+        self.assertNotEqual(otp_row.code, '482910')
+        self.assertEqual(otp_row.code, compute_otp_hmac('9876543210', '482910'))
+        self.assertEqual(otp_row.provider_message_id, 'wamid.test_123')
+
+        # 2. Verify OTP returns single-use action_token (no session issued yet)
+        ver_res_a = self.client.post('/api/website/auth/otp/verify/', {
             'mobile': '9876543210',
-            'code': '123456',
-            'name': 'Rahul Sharma'
+            'code': '482910',
+            'purpose': 'register',
         })
-        self.assertEqual(ver_res.status_code, status.HTTP_200_OK)
-        token = ver_res.data.get('token')
-        self.assertTrue(token)
-        self.assertEqual(ver_res.data['customer']['mobile'], '9876543210')
-        self.assertEqual(ver_res.data['customer']['name'], 'Rahul Sharma')
+        self.assertEqual(ver_res_a.status_code, status.HTTP_200_OK)
+        action_token = ver_res_a.data.get('action_token')
+        self.assertTrue(action_token)
+        self.assertNotIn('token', ver_res_a.data)
+
+        # 3. Single-use enforcement: replay of same OTP fails
+        replay_res = self.client.post('/api/website/auth/otp/verify/', {
+            'mobile': '9876543210',
+            'code': '482910',
+            'purpose': 'register',
+        })
+        self.assertEqual(replay_res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # 4. Weak password is rejected
+        weak_res = self.client.post('/api/website/auth/password/set/', {
+            'mobile': '9876543210',
+            'action_token': action_token,
+            'password': 'short',
+            'confirm_password': 'short',
+        })
+        self.assertEqual(weak_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 5. Cross-purpose token rejected on reset endpoint
+        cross_res = self.client.post('/api/website/auth/password/reset/', {
+            'mobile': '9876543210',
+            'action_token': action_token,
+            'password': 'WonderUser123',
+            'confirm_password': 'WonderUser123',
+        })
+        self.assertEqual(cross_res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # 6. Complete registration by setting password (Argon2id hash)
+        set_res = self.client.post('/api/website/auth/password/set/', {
+            'mobile': '9876543210',
+            'action_token': action_token,
+            'name': 'Rahul Sharma',
+            'password': 'WonderUser123',
+            'confirm_password': 'WonderUser123',
+        })
+        self.assertEqual(set_res.status_code, status.HTTP_201_CREATED)
+        token_a = set_res.data.get('token')
+        self.assertTrue(token_a)
+        self.assertEqual(set_res.data['customer']['mobile'], '9876543210')
+        self.assertEqual(set_res.data['customer']['name'], 'Rahul Sharma')
+        self.assertNotIn('password_hash', set_res.data['customer'])
+
+        customer = Customer.objects.get(mobile='9876543210')
+        self.assertTrue(customer.password_hash.startswith('argon2'))
+        self.assertTrue(customer.check_password('WonderUser123'))
+
+        # 7. Duplicate registration blocked with 409
+        dup_res = self.client.post('/api/website/auth/otp/request/', {
+            'mobile': '9876543210',
+            'purpose': 'register',
+        })
+        self.assertEqual(dup_res.status_code, status.HTTP_409_CONFLICT)
+
+        # 8. Multi-device password login issues token_b without invalidating token_a
+        login_res = self.client.post('/api/website/auth/login/', {
+            'mobile': '9876543210',
+            'password': 'WonderUser123',
+        })
+        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
+        token_b = login_res.data.get('token')
+        self.assertNotEqual(token_a, token_b)
+
+        class DummyReq:
+            def __init__(self, tok):
+                self.headers = {'Authorization': f'Bearer {tok}'}
+
+        self.assertIsNotNone(get_authenticated_customer(DummyReq(token_a)))
+        self.assertIsNotNone(get_authenticated_customer(DummyReq(token_b)))
+
+        # 9. Brute-force password lockout (5 failures -> 429)
+        for _ in range(4):
+            bad_pw = self.client.post('/api/website/auth/login/', {
+                'mobile': '9876543210',
+                'password': 'WrongPassword99',
+            })
+            self.assertEqual(bad_pw.status_code, status.HTTP_401_UNAUTHORIZED)
+        lock_pw = self.client.post('/api/website/auth/login/', {
+            'mobile': '9876543210',
+            'password': 'WrongPassword99',
+        })
+        self.assertEqual(lock_pw.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        # 10. Forgot password flow revokes ALL existing device sessions (token_a and token_b)
+        OTPRateLimitBucket.objects.filter(key='cooldown:9876543210').delete()
+        with patch.dict(os.environ, {
+            'META_WHATSAPP_PHONE_NUMBER_ID': '123456789',
+            'META_WHATSAPP_ACCESS_TOKEN': 'test_token',
+        }):
+            with patch('inventory.whatsapp_service.requests.post', return_value=mock_res):
+                with patch('website.views.secrets.randbelow', return_value=654321):
+                    reset_req = self.client.post('/api/website/auth/otp/request/', {
+                        'mobile': '9876543210',
+                        'purpose': 'reset',
+                    })
+        self.assertEqual(reset_req.status_code, status.HTTP_200_OK)
+
+        reset_ver = self.client.post('/api/website/auth/otp/verify/', {
+            'mobile': '9876543210',
+            'code': '654321',
+            'purpose': 'reset',
+        })
+        self.assertEqual(reset_ver.status_code, status.HTTP_200_OK)
+        reset_action_token = reset_ver.data['action_token']
+
+        reset_res = self.client.post('/api/website/auth/password/reset/', {
+            'mobile': '9876543210',
+            'action_token': reset_action_token,
+            'password': 'NewWonderPass99',
+            'confirm_password': 'NewWonderPass99',
+        })
+        self.assertEqual(reset_res.status_code, status.HTTP_200_OK)
+        token_c = reset_res.data['token']
+
+        # Prior devices logged out; only token_c is valid
+        self.assertIsNone(get_authenticated_customer(DummyReq(token_a)))
+        self.assertIsNone(get_authenticated_customer(DummyReq(token_b)))
+        self.assertIsNotNone(get_authenticated_customer(DummyReq(token_c)))
+
+        # Lockout cleared and new password works while old password fails
+        old_pw_login = self.client.post('/api/website/auth/login/', {
+            'mobile': '9876543210',
+            'password': 'WonderUser123',
+        })
+        self.assertEqual(old_pw_login.status_code, status.HTTP_401_UNAUTHORIZED)
+        new_pw_login = self.client.post('/api/website/auth/login/', {
+            'mobile': '9876543210',
+            'password': 'NewWonderPass99',
+        })
+        self.assertEqual(new_pw_login.status_code, status.HTTP_200_OK)
+
+    def test_otp_rate_limits_failure_preserves_prior_code_and_timeout(self):
+        # Seed an existing valid OTP code
+        prior_otp = CustomerOTP.objects.create(
+            mobile='9876543210',
+            code=compute_otp_hmac('9876543210', '111222'),
+            expires_at=timezone.now() + timezone.timedelta(minutes=5),
+        )
+
+        # 1. Meta API 500 failure marks new OTP used, releases cooldown, and keeps prior_otp valid
+        fail_res = MagicMock()
+        fail_res.status_code = 500
+        fail_res.json.return_value = {'error': {'message': 'Server error'}}
+
+        with patch.dict(os.environ, {
+            'META_WHATSAPP_PHONE_NUMBER_ID': '123456789',
+            'META_WHATSAPP_ACCESS_TOKEN': 'test_token',
+        }):
+            with patch('inventory.whatsapp_service.requests.post', return_value=fail_res):
+                res = self.client.post('/api/website/auth/otp/request/', {'mobile': '9876543210'})
+
+        self.assertEqual(res.status_code, status.HTTP_502_BAD_GATEWAY)
+        prior_otp.refresh_from_db()
+        self.assertFalse(prior_otp.is_used)
+        self.assertEqual(CustomerOTP.objects.filter(mobile='9876543210', is_used=False).count(), 1)
+
+        # 2. Timeout keeps new OTP valid and enforces cooldown on immediate retry
+        with patch.dict(os.environ, {
+            'META_WHATSAPP_PHONE_NUMBER_ID': '123456789',
+            'META_WHATSAPP_ACCESS_TOKEN': 'test_token',
+            'OTP_RESEND_COOLDOWN_SECONDS': '30',
+        }):
+            with patch('inventory.whatsapp_service.requests.post', side_effect=requests.Timeout()):
+                with patch('website.views.secrets.randbelow', return_value=777888):
+                    timeout_res = self.client.post('/api/website/auth/otp/request/', {'mobile': '9876543210'})
+                cooldown_res = self.client.post('/api/website/auth/otp/request/', {'mobile': '9876543210'})
+
+        self.assertEqual(timeout_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(timeout_res.data['delivery_uncertain'])
+        self.assertEqual(cooldown_res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertIn('retry_after', cooldown_res.data)
+
+        # Timeout-issued code still verifies
+        ver_timeout = self.client.post('/api/website/auth/otp/verify/', {
+            'mobile': '9876543210',
+            'code': '777888',
+        })
+        self.assertEqual(ver_timeout.status_code, status.HTTP_200_OK)
+
+    def test_otp_five_attempt_lockout_and_ip_throttle(self):
+        CustomerOTP.objects.create(
+            mobile='9876543211',
+            code=compute_otp_hmac('9876543211', '999000'),
+            expires_at=timezone.now() + timezone.timedelta(minutes=5),
+        )
+        for i in range(4):
+            res = self.client.post('/api/website/auth/otp/verify/', {'mobile': '9876543211', 'code': '000000'})
+            self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
+        # 5th failed attempt locks out the OTP row
+        lock_res = self.client.post('/api/website/auth/otp/verify/', {'mobile': '9876543211', 'code': '000000'})
+        self.assertEqual(lock_res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        # Even the right code fails once locked
+        after_lock = self.client.post('/api/website/auth/otp/verify/', {'mobile': '9876543211', 'code': '999000'})
+        self.assertEqual(after_lock.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Per-IP throttling blocks cycling through different phone numbers
+        mock_res = MagicMock()
+        mock_res.status_code = 200
+        mock_res.json.return_value = {'messages': [{'id': 'wamid.ip_test'}]}
+        with patch.dict(os.environ, {
+            'META_WHATSAPP_PHONE_NUMBER_ID': '123456789',
+            'META_WHATSAPP_ACCESS_TOKEN': 'test_token',
+            'OTP_MAX_PER_IP_10MIN': '2',
+            'INTERNAL_PROXY_SECRET': 'proxy-secret-xyz',
+        }):
+            with patch('inventory.whatsapp_service.requests.post', return_value=mock_res):
+                r1 = self.client.post(
+                    '/api/website/auth/otp/request/',
+                    {'mobile': '9876543212'},
+                    HTTP_X_CLIENT_IP='203.0.113.10',
+                    HTTP_X_INTERNAL_SECRET='proxy-secret-xyz',
+                )
+                r2 = self.client.post(
+                    '/api/website/auth/otp/request/',
+                    {'mobile': '9876543213'},
+                    HTTP_X_CLIENT_IP='203.0.113.10',
+                    HTTP_X_INTERNAL_SECRET='proxy-secret-xyz',
+                )
+                r3 = self.client.post(
+                    '/api/website/auth/otp/request/',
+                    {'mobile': '9876543214'},
+                    HTTP_X_CLIENT_IP='203.0.113.10',
+                    HTTP_X_INTERNAL_SECRET='proxy-secret-xyz',
+                )
+        self.assertEqual(r1.status_code, status.HTTP_200_OK)
+        self.assertEqual(r2.status_code, status.HTTP_200_OK)
+        self.assertEqual(r3.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
 
     def test_order_creation_and_tracking(self):
         # Place order

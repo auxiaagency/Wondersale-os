@@ -7,10 +7,6 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.cache import cache
 from django.utils import timezone
-from reportlab.lib.pagesizes import letter
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib import colors
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +35,7 @@ def load_whatsapp_env_settings():
                     k, v = line.split('=', 1)
                     k = k.strip()
                     v = v.strip().strip("'\"")
-                    if k.startswith(('META_', 'MAX_', 'ORDER_')):
+                    if k.startswith(('META_', 'MAX_', 'ORDER_', 'OTP_', 'INTERNAL_')):
                         os.environ[k] = v
         except Exception as e:
             logger.warning(f"Failed to refresh .env dynamically: {e}")
@@ -49,9 +45,17 @@ def load_whatsapp_env_settings():
         'access_token': os.getenv('META_WHATSAPP_ACCESS_TOKEN', ''),
         'business_id': os.getenv('META_WHATSAPP_BUSINESS_ACCOUNT_ID', ''),
         'webhook_verify_token': os.getenv('META_WHATSAPP_WEBHOOK_VERIFY_TOKEN', ''),
+        'graph_api_version': os.getenv('META_GRAPH_API_VERSION', 'v26.0'),
+        'otp_template_name': os.getenv('META_WHATSAPP_OTP_TEMPLATE_NAME', 'wondersale_otp_login'),
+        'otp_template_lang': os.getenv('META_WHATSAPP_OTP_TEMPLATE_LANG', 'en_US'),
         'max_daily': int(os.getenv('MAX_DAILY_WHATSAPP_MESSAGES', 500)),
+        'max_daily_otps': int(os.getenv('MAX_DAILY_WHATSAPP_OTPS', 1000)),
         'order_cooldown': int(os.getenv('ORDER_RESEND_COOLDOWN_SECONDS', 60)),
+        'otp_cooldown': int(os.getenv('OTP_RESEND_COOLDOWN_SECONDS', 30)),
+        'otp_expiry_seconds': int(os.getenv('OTP_EXPIRY_SECONDS', 300)),
+        'otp_max_attempts': int(os.getenv('OTP_MAX_VERIFY_ATTEMPTS', 5)),
         'max_per_phone_hour': int(os.getenv('MAX_MESSAGES_PER_PHONE_PER_HOUR', 5)),
+        'max_otps_per_phone_hour': int(os.getenv('MAX_OTPS_PER_PHONE_PER_HOUR', 5)),
         'timeout': int(os.getenv('META_API_TIMEOUT_SECONDS', 10)),
     }
 
@@ -141,6 +145,11 @@ def generate_invoice_pdf_buffer(order):
     - Cash, Total Qty, Total Amount, Payable Amount
     - Cashier Name, GSTIN, THANK YOU AND VISIT AGAIN, and TERMS & CONDITIONS.
     """
+    from reportlab.lib.pagesizes import letter
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib import colors
+
     buffer = io.BytesIO()
     # 80mm thermal receipt dimensions: 78mm width, dynamic height
     receipt_width_pt = 78 * 2.83465 # ~221 pt
@@ -584,7 +593,8 @@ def send_whatsapp_bill_for_order(order, recipient_phone=None, pdf_bytes=None, fo
             pdf_bytes = generate_invoice_pdf_buffer(order)
 
         # 2. Upload media
-        media_url = f'https://graph.facebook.com/v20.0/{phone_id}/media'
+        graph_version = limits['graph_api_version']
+        media_url = f'https://graph.facebook.com/{graph_version}/{phone_id}/media'
         headers = {'Authorization': f'Bearer {access_token}'}
         is_exchange = bool(
             getattr(order, 'is_exchange', False) or
@@ -691,7 +701,7 @@ def send_whatsapp_bill_for_order(order, recipient_phone=None, pdf_bytes=None, fo
                 {'type': 'text', 'text': total_amt or '0.00'}
             ]
 
-        msg_url = f'https://graph.facebook.com/v20.0/{phone_id}/messages'
+        msg_url = f'https://graph.facebook.com/{graph_version}/{phone_id}/messages'
         payload = {
             'messaging_product': 'whatsapp',
             'to': clean_phone,
@@ -742,6 +752,83 @@ def send_whatsapp_bill_for_order(order, recipient_phone=None, pdf_bytes=None, fo
     except Exception as e:
         logger.exception("Error sending WhatsApp bill")
         return False, {}, str(e)
+
+
+def send_whatsapp_otp(recipient_phone, otp_code, ttl_seconds=None):
+    """
+    Sends a 6-digit OTP via Meta WhatsApp Cloud API Authentication Template (copy-code format).
+    Returns (dispatch_status: str, response_data: dict, error_message: str)
+    where dispatch_status is one of: 'sent', 'timeout', 'failed'.
+    """
+    limits = load_whatsapp_env_settings()
+    phone_id = limits['phone_id']
+    access_token = limits['access_token']
+    meta_timeout = limits['timeout']
+    graph_version = limits['graph_api_version']
+    template_name = limits['otp_template_name']
+    template_lang = limits['otp_template_lang']
+    ttl = int(ttl_seconds or limits['otp_expiry_seconds'] or 300)
+
+    if not phone_id or not access_token:
+        return 'failed', {}, "Meta WhatsApp credentials (phone ID or access token) are not configured."
+
+    clean_phone = ''.join(filter(str.isdigit, str(recipient_phone or '')))
+    if len(clean_phone) == 10:
+        clean_phone = f'91{clean_phone}'
+    if not clean_phone:
+        return 'failed', {}, "Invalid recipient phone number."
+
+    msg_url = f'https://graph.facebook.com/{graph_version}/{phone_id}/messages'
+    payload = {
+        'messaging_product': 'whatsapp',
+        'recipient_type': 'individual',
+        'to': clean_phone,
+        'type': 'template',
+        'template': {
+            'name': template_name,
+            'language': {'code': template_lang},
+            'components': [
+                {
+                    'type': 'body',
+                    'parameters': [{'type': 'text', 'text': str(otp_code)}],
+                },
+                {
+                    'type': 'button',
+                    'sub_type': 'url',
+                    'index': '0',
+                    'parameters': [{'type': 'text', 'text': str(otp_code)}],
+                },
+            ],
+        },
+        'message_send_ttl_seconds': ttl,
+    }
+
+    try:
+        res = requests.post(
+            msg_url,
+            headers={'Authorization': f'Bearer {access_token}', 'Content-Type': 'application/json'},
+            json=payload,
+            timeout=meta_timeout,
+        )
+        try:
+            res_data = res.json()
+        except ValueError:
+            res_data = {'raw': res.text}
+
+        if res.status_code == 200 and 'messages' in res_data:
+            logger.info(f"WhatsApp OTP dispatched to phone ending in ...{clean_phone[-4:]}")
+            return 'sent', res_data, ""
+
+        err = res_data.get('error', {}).get('message', f'HTTP {res.status_code}')
+        logger.error(f"WhatsApp OTP send error for ...{clean_phone[-4:]}: {res_data}")
+        return 'failed', res_data, f"Meta OTP Send Failed: {err}"
+
+    except requests.Timeout:
+        logger.warning(f"WhatsApp OTP request timed out after {meta_timeout}s for ...{clean_phone[-4:]}")
+        return 'timeout', {}, "WhatsApp gateway timed out. Your code may still arrive shortly."
+    except requests.RequestException as e:
+        logger.exception("Network error sending WhatsApp OTP")
+        return 'failed', {}, str(e)
 
 
 def handle_whatsapp_webhook_verification(hub_mode, hub_verify_token, hub_challenge):

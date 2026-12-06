@@ -45,3 +45,5 @@ backups/
 
 # Local AI Agent & IDE configs
 .agents/
+
+gitkey.txt

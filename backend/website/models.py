@@ -1,6 +1,11 @@
+import hashlib
+import hmac
+import os
 import secrets
 from datetime import timedelta
 from decimal import Decimal
+from django.conf import settings
+from django.contrib.auth.hashers import check_password as django_check_password, make_password
 from django.db import models
 from django.utils import timezone
 
@@ -14,6 +19,9 @@ class Customer(models.Model):
     name = models.CharField(max_length=255, blank=True, default="")
     email = models.EmailField(blank=True, default="")
     is_active = models.BooleanField(default=True)
+
+    password_hash = models.CharField(max_length=255, blank=True, default="")
+    password_set_at = models.DateTimeField(blank=True, null=True)
 
     auth_token = models.CharField(max_length=64, blank=True, null=True, db_index=True)
     token_expires_at = models.DateTimeField(blank=True, null=True)
@@ -50,13 +58,74 @@ class Customer(models.Model):
             return False
         return timezone.now() < self.token_expires_at
 
+    def set_password(self, raw_password: str):
+        """Hashes and stores a customer password using Django's Argon2id hasher."""
+        self.password_hash = make_password(raw_password)
+        self.password_set_at = timezone.now()
+
+    def check_password(self, raw_password: str) -> bool:
+        """Verifies a plaintext password against the stored Argon2id hash."""
+        if not self.password_hash:
+            return False
+        return django_check_password(raw_password, self.password_hash)
+
+    def has_usable_password(self) -> bool:
+        return bool(self.password_hash)
+
+
+class CustomerSession(models.Model):
+    """
+    Independent per-device session tokens so logging in on a new device
+    does not log out existing devices.
+    """
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.CASCADE,
+        related_name='sessions'
+    )
+    token = models.CharField(max_length=64, unique=True, db_index=True)
+    expires_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Customer Session'
+        verbose_name_plural = 'Customer Sessions'
+
+    @classmethod
+    def issue(cls, customer, days_valid=30):
+        session = cls.objects.create(
+            customer=customer,
+            token=secrets.token_hex(32),
+            expires_at=timezone.now() + timedelta(days=days_valid),
+        )
+        return session.token
+
+    def is_valid(self):
+        return timezone.now() < self.expires_at
+
+
+def compute_otp_hmac(mobile: str, raw_code: str) -> str:
+    """Computes a keyed HMAC-SHA256 hex digest for an OTP code."""
+    secret = os.getenv('OTP_HMAC_SECRET') or settings.SECRET_KEY
+    msg = f"{mobile}:{raw_code}".encode('utf-8')
+    return hmac.new(secret.encode('utf-8'), msg, hashlib.sha256).hexdigest()
+
 
 class CustomerOTP(models.Model):
     """
-    6-digit one-time password records for customer phone verification.
+    HMAC-hashed 6-digit one-time password records for customer WhatsApp verification.
     """
+    PURPOSE_CHOICES = [
+        ('register', 'Register'),
+        ('reset', 'Password Reset'),
+    ]
+
     mobile = models.CharField(max_length=20, db_index=True)
-    code = models.CharField(max_length=6)
+    purpose = models.CharField(max_length=16, choices=PURPOSE_CHOICES, default='register', db_index=True)
+    code = models.CharField(max_length=64)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    provider_message_id = models.CharField(max_length=128, blank=True, default="")
     is_used = models.BooleanField(default=False)
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
@@ -67,10 +136,82 @@ class CustomerOTP(models.Model):
         verbose_name_plural = 'Customer OTPs'
 
     def __str__(self):
-        return f"OTP for {self.mobile} ({'Used' if self.is_used else 'Active'})"
+        return f"OTP ({self.purpose}) for {self.mobile} ({'Used' if self.is_used else 'Active'})"
 
     def is_valid(self):
         return not self.is_used and timezone.now() < self.expires_at
+
+
+class PasswordActionToken(models.Model):
+    """
+    Short-lived, single-use token issued after WhatsApp OTP verification
+    to authorize setting (registration) or resetting (forgot password) a password.
+    """
+    PURPOSE_CHOICES = [
+        ('register', 'Register'),
+        ('reset', 'Password Reset'),
+    ]
+
+    mobile = models.CharField(max_length=20, db_index=True)
+    purpose = models.CharField(max_length=16, choices=PURPOSE_CHOICES, db_index=True)
+    token_hash = models.CharField(max_length=64, unique=True, db_index=True)
+    is_used = models.BooleanField(default=False)
+    expires_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Password Action Token'
+        verbose_name_plural = 'Password Action Tokens'
+
+    @staticmethod
+    def hash_token(raw_token: str) -> str:
+        return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
+
+    @classmethod
+    def issue(cls, mobile: str, purpose: str, ttl_minutes: int = 10) -> str:
+        raw_token = secrets.token_urlsafe(32)
+        cls.objects.filter(mobile=mobile, purpose=purpose, is_used=False).update(is_used=True)
+        cls.objects.create(
+            mobile=mobile,
+            purpose=purpose,
+            token_hash=cls.hash_token(raw_token),
+            expires_at=timezone.now() + timedelta(minutes=ttl_minutes),
+        )
+        return raw_token
+
+    @classmethod
+    def consume(cls, raw_token: str, mobile: str, purpose: str) -> bool:
+        if not raw_token:
+            return False
+        token_hash = cls.hash_token(raw_token)
+        updated = cls.objects.filter(
+            token_hash=token_hash,
+            mobile=mobile,
+            purpose=purpose,
+            is_used=False,
+            expires_at__gte=timezone.now(),
+        ).update(is_used=True)
+        return updated == 1
+
+
+class OTPRateLimitBucket(models.Model):
+    """
+    Database-backed atomic rate limit and cooldown bucket shared across all Gunicorn workers
+    without requiring Redis.
+    """
+    key = models.CharField(max_length=128, unique=True, db_index=True)
+    count = models.PositiveIntegerField(default=0)
+    window_expires_at = models.DateTimeField()
+    locked_until = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'OTP Rate Limit Bucket'
+        verbose_name_plural = 'OTP Rate Limit Buckets'
+
+    def __str__(self):
+        return f"{self.key} (count={self.count})"
 
 
 class WebsiteOrder(models.Model):

@@ -32,6 +32,10 @@ import {
   Layers,
   Award,
   Package,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  X,
 } from "lucide-react";
 import { formatPrice } from "@/lib/format";
 import { useStorefront } from "@/context/StorefrontContext";
@@ -347,6 +351,8 @@ function ProductDetailContent() {
   const [loading, setLoading] = useState(true);
   const [selectedVariantIdx, setSelectedVariantIdx] = useState(0);
   const [activeImageIdx, setActiveImageIdx] = useState(0);
+  const [isImageModalOpen, setIsImageModalOpen] = useState(false);
+  const [zoomLevel, setZoomLevel] = useState(1);
   const [pincode, setPincode] = useState(location?.pincode || "462001");
   const [isChangingPincode, setIsChangingPincode] = useState(false);
   const [pincodeMessage, setPincodeMessage] = useState("Standard Delivery Available");
@@ -736,7 +742,11 @@ function ProductDetailContent() {
                   <img
                     src={currentDisplayImage}
                     alt={product.title}
-                    className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-105"
+                    onClick={() => {
+                      setZoomLevel(1);
+                      setIsImageModalOpen(true);
+                    }}
+                    className="w-full h-full object-contain rounded-xl transition-transform duration-300 group-hover:scale-105 cursor-zoom-in"
                   />
                 ) : (
                   <div className="text-center text-[#680114]/80">
@@ -1064,7 +1074,7 @@ function ProductDetailContent() {
         <div className="p-3.5 space-y-3.5">
           {/* 2. IMAGE GALLERY HERO CARD */}
           <section className="bg-[#EFE0BC] border-2 border-[#680114] rounded-2xl shadow-xs overflow-hidden">
-            <div className="relative mx-auto flex h-64 w-full items-center justify-center p-4 bg-[#F6E9C8]">
+            <div className="relative mx-auto flex aspect-square w-full items-center justify-center p-4 bg-[#F6E9C8]">
               {savingsPercent > 0 && (
                 <div className="absolute top-3 left-3 z-10 flex items-center gap-1 rounded-full bg-[#680114] px-2.5 py-1 text-xs font-black uppercase tracking-wider text-[#F6E9C8] shadow-2xs">
                   <Flame className="h-3.5 w-3.5 fill-current" />
@@ -1077,7 +1087,11 @@ function ProductDetailContent() {
                 <img
                   src={currentDisplayImage}
                   alt={product.title}
-                  className="h-full w-auto max-h-56 object-contain transition-transform duration-300 drop-shadow-sm"
+                  onClick={() => {
+                    setZoomLevel(1);
+                    setIsImageModalOpen(true);
+                  }}
+                  className="h-full w-full object-contain rounded-xl transition-transform duration-300 drop-shadow-sm cursor-zoom-in"
                 />
               ) : (
                 <div className="text-center text-[#680114]/80">
@@ -1404,6 +1418,76 @@ function ProductDetailContent() {
           </div>
         </div>
       </div>
+      {/* FULL VIEW IMAGE MODAL WITH ZOOM */}
+      {isImageModalOpen && currentDisplayImage && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-black/90 backdrop-blur-xs animate-in fade-in duration-150"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Full view product image"
+        >
+          {/* Top Controls */}
+          <div className="flex items-center justify-between px-4 py-3 bg-black/50 border-b border-white/10">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setZoomLevel((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                aria-label="Zoom out"
+              >
+                <ZoomOut className="w-4 h-4" />
+              </button>
+              <span className="text-xs font-bold text-white min-w-[48px] text-center">
+                {Math.round(zoomLevel * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setZoomLevel((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                aria-label="Zoom in"
+              >
+                <ZoomIn className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomLevel(1)}
+                className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                aria-label="Reset zoom"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsImageModalOpen(false)}
+              className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+              aria-label="Close full view"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Image Area */}
+          <div
+            className="flex-1 overflow-auto flex items-center justify-center p-4"
+            onClick={() => setIsImageModalOpen(false)}
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={currentDisplayImage}
+              alt={product.title}
+              onClick={(e) => {
+                e.stopPropagation();
+                setZoomLevel((z) => (z === 1 ? 2 : 1));
+              }}
+              style={{ transform: `scale(${zoomLevel})` }}
+              className="max-h-full max-w-full object-contain rounded-2xl transition-transform duration-200 cursor-zoom-in select-none"
+            />
+          </div>
+        </div>
+      )}
+
+
     </div>
   );
 }

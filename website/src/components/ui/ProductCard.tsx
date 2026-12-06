@@ -114,19 +114,17 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   // Default: Vertical Grid Card
   return (
     <div
-      className={`w-full h-full bg-[#F6E9C8] rounded-xl border-2 p-1 sm:p-1.5 shadow-2xs hover:shadow-md transition-all relative flex flex-col justify-between group overflow-hidden ${
-        !inStock
-          ? "border-[#680114]/40 bg-[#EDE4CE]"
-          : "border-[#680114]"
-      }`}
+      className={`w-full h-full bg-[#F6E9C8] rounded-xl border-2 p-1 sm:p-1.5 shadow-2xs hover:shadow-md transition-all relative flex flex-col justify-between group overflow-hidden ${!inStock
+        ? "border-[#680114]/40 bg-[#EDE4CE]"
+        : "border-[#680114]"
+        }`}
     >
       <div className="flex flex-col flex-1">
         {/* Product Image Frame */}
-        <div className={`w-full aspect-square rounded-lg flex items-center justify-center overflow-hidden relative border ${
-          !inStock
-            ? "bg-[#E6DCC4] border-[#680114]/15"
-            : "bg-[#F6E9C8] border-[#680114]/20"
-        }`}>
+        <div className={`w-full aspect-square rounded-lg flex items-center justify-center overflow-hidden relative border ${!inStock
+          ? "bg-[#E6DCC4] border-[#680114]/15"
+          : "bg-[#F6E9C8] border-[#680114]/20"
+          }`}>
           {/* Top Left Discount Tag */}
           {discount > 0 && inStock ? (
             <div className="absolute top-1 left-1 z-10 flex items-center">
@@ -154,11 +152,10 @@ export const ProductCard: React.FC<ProductCardProps> = ({
             aria-label="Wishlist"
           >
             <Heart
-              className={`w-3 h-3 sm:w-3.5 sm:h-3.5 transition-all ${
-                isWishlisted
-                  ? "fill-[#680114] text-[#680114] stroke-[2]"
-                  : "fill-transparent text-[#680114] stroke-[2] hover:fill-[#680114]/20"
-              }`}
+              className={`w-3 h-3 sm:w-3.5 sm:h-3.5 transition-all ${isWishlisted
+                ? "fill-[#680114] text-[#680114] stroke-[2]"
+                : "fill-transparent text-[#680114] stroke-[2] hover:fill-[#680114]/20"
+                }`}
             />
           </button>
 
@@ -177,7 +174,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
                   loading="lazy"
                   decoding="async"
                   draggable={false}
-                  className={`w-full h-full object-contain pointer-events-none select-none transition-transform duration-200 ${
+                  className={`w-full h-full object-contain rounded-xl pointer-events-none select-none transition-transform duration-200 ${
                     !inStock ? "opacity-60 contrast-95" : "group-hover:scale-105"
                   }`}
                 />
@@ -195,7 +192,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
               loading="lazy"
               decoding="async"
               draggable={false}
-              className={`w-full h-full object-contain p-0.5 sm:p-1 pointer-events-none select-none ${
+              className={`w-full h-full object-contain rounded-xl pointer-events-none select-none ${
                 !inStock ? "opacity-60 contrast-95" : ""
               }`}
             />
@@ -219,16 +216,14 @@ export const ProductCard: React.FC<ProductCardProps> = ({
         <div className="pt-1 sm:pt-1.5 pb-0.5 flex items-start h-[26px] sm:h-[32px] overflow-hidden">
           {slug ? (
             <Link href={`/product/${slug}`} className="hover:text-[#7A0C16] transition-colors w-full">
-              <h3 className={`text-[9.5px] sm:text-[10.5px] md:text-[11px] font-semibold line-clamp-2 leading-tight ${
-                !inStock ? "text-[#680114]/80" : "text-[#680114]"
-              }`}>
+              <h3 className={`text-[9.5px] sm:text-[10.5px] md:text-[11px] font-semibold line-clamp-2 leading-tight ${!inStock ? "text-[#680114]/80" : "text-[#680114]"
+                }`}>
                 {title}
               </h3>
             </Link>
           ) : (
-            <h3 className={`text-[9.5px] sm:text-[10.5px] md:text-[11px] font-semibold line-clamp-2 leading-tight w-full ${
-              !inStock ? "text-[#680114]/80" : "text-[#680114]"
-            }`}>
+            <h3 className={`text-[9.5px] sm:text-[10.5px] md:text-[11px] font-semibold line-clamp-2 leading-tight w-full ${!inStock ? "text-[#680114]/80" : "text-[#680114]"
+              }`}>
               {title}
             </h3>
           )}
@@ -237,9 +232,8 @@ export const ProductCard: React.FC<ProductCardProps> = ({
 
       {/* Price row */}
       <div className="flex items-baseline gap-1 min-w-0 flex-wrap pt-0.5">
-        <span className={`text-[11px] sm:text-[12.5px] md:text-[13.5px] font-black leading-tight tracking-tight whitespace-nowrap ${
-          !inStock ? "text-[#680114]/60" : "text-[#680114]"
-        }`}>
+        <span className={`text-[11px] sm:text-[12.5px] md:text-[13.5px] font-black leading-tight tracking-tight whitespace-nowrap ${!inStock ? "text-[#680114]/60" : "text-[#680114]"
+          }`}>
           {formatPrice(sellingPricePaise)}
         </span>
         {discount > 0 && (

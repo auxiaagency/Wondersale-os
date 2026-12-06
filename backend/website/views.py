@@ -1,11 +1,19 @@
+import hmac
 import logging
+import os
 import random
+import re
+import secrets
 import string
 from datetime import timedelta
 from decimal import Decimal
 
-from django.db import transaction
-from django.db.models import Q
+from django.conf import settings
+from django.contrib.auth.hashers import check_password as django_check_password, make_password
+from django.contrib.auth.password_validation import CommonPasswordValidator
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
+from django.db.models import F, Q
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 
@@ -15,7 +23,17 @@ from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 
 from inventory.models import Item, Category, Customer as POSCustomer
-from .models import Customer, CustomerOTP, WebsiteOrder, WebsiteOrderItem
+from inventory.whatsapp_service import load_whatsapp_env_settings, send_whatsapp_otp
+from .models import (
+    Customer,
+    CustomerOTP,
+    CustomerSession,
+    OTPRateLimitBucket,
+    PasswordActionToken,
+    WebsiteOrder,
+    WebsiteOrderItem,
+    compute_otp_hmac,
+)
 from .serializers import (
     PublicItemSerializer,
     PublicCategorySerializer,
@@ -47,6 +65,18 @@ def get_authenticated_customer(request):
     if not token:
         return None
 
+    # 1. Check multi-device CustomerSession first
+    try:
+        session = CustomerSession.objects.select_related('customer').get(
+            token=token,
+            customer__is_active=True,
+        )
+        if session.is_valid():
+            return session.customer
+    except CustomerSession.DoesNotExist:
+        pass
+
+    # 2. Backward-compatible fallback to legacy Customer.auth_token
     try:
         customer = Customer.objects.get(auth_token=token, is_active=True)
         if customer.is_token_valid():
@@ -415,112 +445,626 @@ class TrendingSearchesPublicListView(APIView):
 
 
 
+def _normalize_indian_mobile(raw_mobile: str) -> str:
+    """Normalizes input to a 10-digit Indian mobile number, or returns empty string if invalid."""
+    digits = re.sub(r'\D', '', str(raw_mobile or ''))
+    if len(digits) == 12 and digits.startswith('91'):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith('0'):
+        digits = digits[1:]
+    if re.fullmatch(r'[6-9]\d{9}', digits):
+        return digits
+    return ''
+
+
+def _get_trusted_client_ip(request) -> str:
+    """Extracts client IP, trusting X-Client-IP only when INTERNAL_PROXY_SECRET matches."""
+    proxy_secret = os.getenv('INTERNAL_PROXY_SECRET', '')
+    provided_secret = request.headers.get('X-Internal-Secret', '')
+    if proxy_secret and provided_secret and hmac.compare_digest(proxy_secret, provided_secret):
+        forwarded_ip = request.headers.get('X-Client-IP', '').strip()
+        if forwarded_ip:
+            return forwarded_ip.split(',')[0].strip()[:64]
+    return (request.META.get('REMOTE_ADDR') or 'unknown')[:64]
+
+
+def _get_or_create_bucket_locked(key: str, default_window: timedelta) -> OTPRateLimitBucket:
+    """Fetches an OTPRateLimitBucket row with row-level lock, creating it safely on contention."""
+    now = timezone.now()
+    try:
+        return OTPRateLimitBucket.objects.select_for_update().get(key=key)
+    except OTPRateLimitBucket.DoesNotExist:
+        try:
+            with transaction.atomic():
+                OTPRateLimitBucket.objects.create(
+                    key=key,
+                    count=0,
+                    window_expires_at=now + default_window,
+                )
+        except IntegrityError:
+            pass
+        return OTPRateLimitBucket.objects.select_for_update().get(key=key)
+
+
+def _check_and_reserve_otp_limits(mobile: str, client_ip: str, limits: dict):
+    """
+    Atomically checks per-IP limit, separate daily OTP quota, per-phone hourly limit,
+    and per-phone cooldown lock using DB row locks (shared across all Gunicorn workers).
+    Returns (allowed: bool, retry_after_seconds: int, error_message: str).
+    """
+    now = timezone.now()
+    cooldown_sec = limits['otp_cooldown']
+    max_daily_otps = limits['max_daily_otps']
+    max_phone_hour = limits['max_otps_per_phone_hour']
+    max_ip_10m = int(os.getenv('OTP_MAX_PER_IP_10MIN', 10))
+    today_str = timezone.localtime(now).strftime('%Y-%m-%d')
+
+    with transaction.atomic():
+        # 1. Per-phone cooldown check & atomic reservation
+        cooldown_bucket = _get_or_create_bucket_locked(
+            f"cooldown:{mobile}",
+            timedelta(seconds=cooldown_sec),
+        )
+        if cooldown_bucket.locked_until and cooldown_bucket.locked_until > now:
+            remaining = max(1, int((cooldown_bucket.locked_until - now).total_seconds()))
+            return (
+                False,
+                remaining,
+                f"Please wait {remaining} seconds before requesting another WhatsApp code.",
+            )
+
+        # 2. Per-IP 10-minute throttle
+        ip_bucket = _get_or_create_bucket_locked(f"ip:{client_ip}", timedelta(minutes=10))
+        if ip_bucket.window_expires_at <= now:
+            ip_bucket.count = 0
+            ip_bucket.window_expires_at = now + timedelta(minutes=10)
+        if ip_bucket.count >= max_ip_10m:
+            remaining = max(1, int((ip_bucket.window_expires_at - now).total_seconds()))
+            return (
+                False,
+                remaining,
+                "Too many OTP requests from this network. Please try again shortly.",
+            )
+
+        # 3. Per-phone hourly limit
+        phone_bucket = _get_or_create_bucket_locked(f"phone_hr:{mobile}", timedelta(hours=1))
+        if phone_bucket.window_expires_at <= now:
+            phone_bucket.count = 0
+            phone_bucket.window_expires_at = now + timedelta(hours=1)
+        if phone_bucket.count >= max_phone_hour:
+            remaining = max(1, int((phone_bucket.window_expires_at - now).total_seconds()))
+            return (
+                False,
+                remaining,
+                f"Too many verification codes requested for this number. Limit is {max_phone_hour} per hour.",
+            )
+
+        # 4. Separate daily OTP quota (isolated from POS/order invoice quota)
+        daily_bucket = _get_or_create_bucket_locked(f"daily_otp:{today_str}", timedelta(hours=48))
+        if daily_bucket.window_expires_at <= now:
+            daily_bucket.count = 0
+            daily_bucket.window_expires_at = now + timedelta(hours=48)
+        if daily_bucket.count >= max_daily_otps:
+            return (
+                False,
+                3600,
+                "Daily OTP dispatch limit reached. Please contact Store Help Desk for assistance.",
+            )
+
+        # Reserve all counters and cooldown lock atomically before Meta API call
+        cooldown_bucket.locked_until = now + timedelta(seconds=cooldown_sec)
+        cooldown_bucket.window_expires_at = now + timedelta(seconds=cooldown_sec)
+        cooldown_bucket.save(update_fields=['locked_until', 'window_expires_at', 'updated_at'])
+
+        ip_bucket.count += 1
+        ip_bucket.save(update_fields=['count', 'window_expires_at', 'updated_at'])
+
+        phone_bucket.count += 1
+        phone_bucket.save(update_fields=['count', 'window_expires_at', 'updated_at'])
+
+        daily_bucket.count += 1
+        daily_bucket.save(update_fields=['count', 'window_expires_at', 'updated_at'])
+
+    return True, cooldown_sec, ""
+
+
+def _release_otp_cooldown(mobile: str):
+    """Releases per-phone cooldown reservation after a clear non-timeout Meta API failure."""
+    with transaction.atomic():
+        OTPRateLimitBucket.objects.filter(key=f"cooldown:{mobile}").update(locked_until=None)
+
+
+_DUMMY_PASSWORD_HASH = make_password("wondersale_timing_shield_#9!")
+_COMMON_PW_VALIDATOR = CommonPasswordValidator()
+
+
+def _validate_customer_password(raw_password: str, mobile: str = "") -> str:
+    """
+    Validates customer password policy: 8-128 chars, at least 1 letter and 1 digit,
+    not equal to mobile number, and not a common password.
+    Returns empty string if valid, or a clear error message.
+    """
+    if not isinstance(raw_password, str) or len(raw_password) < 8:
+        return "Password must be at least 8 characters long."
+    if len(raw_password) > 128:
+        return "Password must be 128 characters or fewer."
+    if not re.search(r'[A-Za-z]', raw_password) or not re.search(r'\d', raw_password):
+        return "Password must contain at least one letter and one number."
+    if mobile and mobile in raw_password:
+        return "Password cannot contain your mobile number."
+    try:
+        _COMMON_PW_VALIDATOR.validate(raw_password)
+    except DjangoValidationError:
+        return "This password is too common. Please choose a stronger password."
+    return ""
+
+
+def _check_login_rate_limits(mobile: str, client_ip: str):
+    """Checks per-mobile and per-IP failed password login lockouts."""
+    now = timezone.now()
+    with transaction.atomic():
+        phone_bucket = _get_or_create_bucket_locked(f"login_fail_phone:{mobile}", timedelta(minutes=15))
+        if phone_bucket.locked_until and phone_bucket.locked_until > now:
+            remaining = max(1, int((phone_bucket.locked_until - now).total_seconds()))
+            return False, remaining, "Too many failed login attempts. Try again later or use Forgot Password."
+
+        ip_bucket = _get_or_create_bucket_locked(f"login_fail_ip:{client_ip}", timedelta(minutes=15))
+        if ip_bucket.window_expires_at <= now:
+            ip_bucket.count = 0
+            ip_bucket.window_expires_at = now + timedelta(minutes=15)
+            ip_bucket.save(update_fields=['count', 'window_expires_at', 'updated_at'])
+        if ip_bucket.count >= 20:
+            remaining = max(1, int((ip_bucket.window_expires_at - now).total_seconds()))
+            return False, remaining, "Too many login attempts from this network. Please wait and try again."
+    return True, 0, ""
+
+
+def _record_login_failure(mobile: str, client_ip: str, record_phone: bool = True):
+    """Increments failed login counters; locks mobile after 5 consecutive failures."""
+    now = timezone.now()
+    max_fails = 5
+    lock_minutes = 15
+    with transaction.atomic():
+        ip_bucket = _get_or_create_bucket_locked(f"login_fail_ip:{client_ip}", timedelta(minutes=15))
+        if ip_bucket.window_expires_at <= now:
+            ip_bucket.count = 0
+            ip_bucket.window_expires_at = now + timedelta(minutes=15)
+        ip_bucket.count += 1
+        ip_bucket.save(update_fields=['count', 'window_expires_at', 'updated_at'])
+
+        if not record_phone:
+            return False, 0
+
+        phone_bucket = _get_or_create_bucket_locked(f"login_fail_phone:{mobile}", timedelta(minutes=lock_minutes))
+        if phone_bucket.window_expires_at <= now:
+            phone_bucket.count = 0
+            phone_bucket.locked_until = None
+            phone_bucket.window_expires_at = now + timedelta(minutes=lock_minutes)
+        phone_bucket.count += 1
+        if phone_bucket.count >= max_fails:
+            phone_bucket.locked_until = now + timedelta(minutes=lock_minutes)
+            phone_bucket.save(update_fields=['count', 'locked_until', 'window_expires_at', 'updated_at'])
+            return True, lock_minutes * 60
+        phone_bucket.save(update_fields=['count', 'window_expires_at', 'updated_at'])
+        return False, max_fails - phone_bucket.count
+
+
+def _clear_login_failures(mobile: str):
+    OTPRateLimitBucket.objects.filter(key=f"login_fail_phone:{mobile}").update(
+        count=0,
+        locked_until=None,
+    )
+
+
 class OTPRequestView(APIView):
     """
-    Request a 6-digit OTP to mobile phone for customer login.
+    Request a 6-digit OTP via Meta WhatsApp Cloud API for registration or password reset.
     """
     authentication_classes = []
     permission_classes = []
 
     def post(self, request):
-        mobile = str(request.data.get('mobile', '')).strip().replace(' ', '').replace('-', '')
-        if not mobile or len(mobile) < 10:
+        mobile = _normalize_indian_mobile(request.data.get('mobile', ''))
+        purpose = str(request.data.get('purpose', 'register')).strip().lower()
+        if purpose not in ('register', 'reset'):
             return Response(
-                {'detail': 'Please provide a valid 10-digit mobile number.'},
+                {'detail': 'Invalid OTP purpose.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Standardize 10 digit number
-        if len(mobile) > 10 and mobile.startswith('+91'):
-            mobile = mobile[3:]
-        elif len(mobile) > 10 and mobile.startswith('0'):
-            mobile = mobile[1:]
+        if not mobile:
+            return Response(
+                {'detail': 'Please provide a valid 10-digit Indian mobile number.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
-        # Fixed test code in dev, random 6-digit in prod
-        code = "123456" if True else "".join([str(random.randint(0, 9)) for _ in range(6)])
-        expires_at = timezone.now() + timedelta(minutes=10)
+        existing_customer = Customer.objects.filter(mobile=mobile).first()
+        if purpose == 'register' and existing_customer and existing_customer.has_usable_password():
+            return Response(
+                {
+                    'detail': 'An account with this mobile number already exists. Please sign in with your password.',
+                    'account_exists': True,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        if purpose == 'reset' and (not existing_customer or not existing_customer.is_active):
+            return Response(
+                {
+                    'detail': 'No account found with this mobile number. Please create a new account.',
+                    'account_not_found': True,
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
-        CustomerOTP.objects.create(
+        limits = load_whatsapp_env_settings()
+        client_ip = _get_trusted_client_ip(request)
+
+        # 1. Check & reserve limits atomically BEFORE creating or invalidating any OTP
+        allowed, retry_after, reject_msg = _check_and_reserve_otp_limits(mobile, client_ip, limits)
+        if not allowed:
+            return Response(
+                {'detail': reject_msg, 'retry_after': retry_after},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={'Retry-After': str(retry_after)},
+            )
+
+        expiry_seconds = limits['otp_expiry_seconds']
+        cooldown_seconds = limits['otp_cooldown']
+        dev_bypass = settings.DEBUG and os.getenv('OTP_DEV_BYPASS_ENABLED', 'False').lower() == 'true'
+
+        raw_code = f"{secrets.randbelow(1000000):06d}"
+        otp_row = CustomerOTP.objects.create(
             mobile=mobile,
-            code=code,
-            expires_at=expires_at
+            purpose=purpose,
+            code=compute_otp_hmac(mobile, raw_code),
+            expires_at=timezone.now() + timedelta(seconds=expiry_seconds),
         )
 
-        logger.info(f"[WEBSITE OTP] Sent OTP {code} to {mobile}")
+        # Dev-only mode without Meta credentials
+        if dev_bypass and (not limits['phone_id'] or not limits['access_token']):
+            CustomerOTP.objects.filter(
+                mobile=mobile,
+                purpose=purpose,
+                is_used=False,
+            ).exclude(pk=otp_row.pk).update(is_used=True)
+            return Response({
+                'message': 'Development OTP generated (WhatsApp API bypassed in DEBUG mode).',
+                'mobile': mobile,
+                'purpose': purpose,
+                'expires_in_seconds': expiry_seconds,
+                'cooldown_seconds': cooldown_seconds,
+                'channel': 'whatsapp',
+                'dev_otp': raw_code,
+            })
 
-        return Response({
-            'message': 'OTP sent successfully to your mobile number.',
-            'mobile': mobile,
-            'expires_in_seconds': 600,
-            'dev_otp': code,
-        })
+        # 2. Dispatch via Meta WhatsApp Cloud API
+        dispatch_status, res_data, err_msg = send_whatsapp_otp(
+            mobile,
+            raw_code,
+            ttl_seconds=expiry_seconds,
+        )
+
+        if dispatch_status == 'sent':
+            msg_id = ''
+            messages = res_data.get('messages') or []
+            if messages and isinstance(messages[0], dict):
+                msg_id = messages[0].get('id', '')
+            if msg_id:
+                otp_row.provider_message_id = msg_id
+                otp_row.save(update_fields=['provider_message_id'])
+
+            # Retire older active codes for same mobile+purpose ONLY after Meta accepts the new one
+            CustomerOTP.objects.filter(
+                mobile=mobile,
+                purpose=purpose,
+                is_used=False,
+            ).exclude(pk=otp_row.pk).update(is_used=True)
+
+            payload = {
+                'message': 'Verification code requested on WhatsApp.',
+                'mobile': mobile,
+                'purpose': purpose,
+                'expires_in_seconds': expiry_seconds,
+                'cooldown_seconds': cooldown_seconds,
+                'channel': 'whatsapp',
+            }
+            if dev_bypass:
+                payload['dev_otp'] = raw_code
+            return Response(payload)
+
+        if dispatch_status == 'timeout':
+            return Response({
+                'message': 'WhatsApp request timed out; your verification code may still arrive shortly.',
+                'mobile': mobile,
+                'purpose': purpose,
+                'expires_in_seconds': expiry_seconds,
+                'cooldown_seconds': cooldown_seconds,
+                'channel': 'whatsapp',
+                'delivery_uncertain': True,
+            })
+
+        # Clear Meta failure: mark the new row used and release cooldown so user can retry
+        otp_row.is_used = True
+        otp_row.save(update_fields=['is_used'])
+        _release_otp_cooldown(mobile)
+        return Response(
+            {'detail': err_msg or 'Failed to send verification code via WhatsApp. Please try again.'},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
 
 
 class OTPVerifyView(APIView):
     """
-    Verify 6-digit OTP, authenticate or register the online customer, and issue bearer token.
+    Verify 6-digit WhatsApp OTP and issue a single-use PasswordActionToken
+    so the customer can create or reset their password.
     """
     authentication_classes = []
     permission_classes = []
 
     def post(self, request):
-        mobile = str(request.data.get('mobile', '')).strip().replace(' ', '').replace('-', '')
+        mobile = _normalize_indian_mobile(request.data.get('mobile', ''))
         code = str(request.data.get('code', '')).strip()
-        name = str(request.data.get('name', '')).strip()
+        purpose = str(request.data.get('purpose', 'register')).strip().lower()
 
-        if len(mobile) > 10 and mobile.startswith('+91'):
-            mobile = mobile[3:]
-        elif len(mobile) > 10 and mobile.startswith('0'):
-            mobile = mobile[1:]
-
-        if not mobile or not code:
+        if purpose not in ('register', 'reset'):
             return Response(
-                {'detail': 'Mobile and OTP code are required.'},
+                {'detail': 'Invalid OTP purpose.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Verify OTP
+        if not mobile or not re.fullmatch(r'\d{6}', code):
+            return Response(
+                {'detail': 'Valid 10-digit mobile number and 6-digit OTP code are required.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        limits = load_whatsapp_env_settings()
+        max_attempts = limits['otp_max_attempts']
+        dev_bypass = settings.DEBUG and os.getenv('OTP_DEV_BYPASS_ENABLED', 'False').lower() == 'true'
+        now = timezone.now()
+
         otp_record = CustomerOTP.objects.filter(
             mobile=mobile,
-            code=code,
+            purpose=purpose,
             is_used=False,
-            expires_at__gte=timezone.now()
-        ).first()
+            expires_at__gte=now,
+        ).order_by('-created_at').first()
 
-        # Allow fallback dev code 123456
-        if not otp_record and code != "123456":
+        verified = False
+        if otp_record:
+            expected_hmac = compute_otp_hmac(mobile, code)
+            if hmac.compare_digest(otp_record.code, expected_hmac):
+                updated = CustomerOTP.objects.filter(
+                    pk=otp_record.pk,
+                    is_used=False,
+                    expires_at__gte=timezone.now(),
+                ).update(is_used=True)
+                if updated == 1:
+                    verified = True
+            else:
+                CustomerOTP.objects.filter(pk=otp_record.pk, is_used=False).update(
+                    attempts=F('attempts') + 1
+                )
+                otp_record.refresh_from_db(fields=['attempts', 'is_used'])
+                if otp_record.attempts >= max_attempts:
+                    CustomerOTP.objects.filter(pk=otp_record.pk, is_used=False).update(is_used=True)
+                    return Response(
+                        {'detail': 'Too many invalid attempts. Please request a new WhatsApp code.'},
+                        status=status.HTTP_429_TOO_MANY_REQUESTS,
+                    )
+                remaining = max_attempts - otp_record.attempts
+                return Response(
+                    {'detail': f'Invalid OTP code. {remaining} attempt(s) remaining.'},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
+
+        if not verified and not (dev_bypass and code == '123456'):
             return Response(
                 {'detail': 'Invalid or expired OTP code.'},
-                status=status.HTTP_400_BAD_REQUEST
+                status=status.HTTP_401_UNAUTHORIZED
             )
 
-        if otp_record:
-            otp_record.is_used = True
-            otp_record.save(update_fields=['is_used'])
+        action_token = PasswordActionToken.issue(mobile=mobile, purpose=purpose, ttl_minutes=10)
+        return Response({
+            'message': 'OTP verified. Please set your password.',
+            'mobile': mobile,
+            'purpose': purpose,
+            'action_token': action_token,
+        })
 
-        # Get or create website Customer
-        customer, created = Customer.objects.get_or_create(
-            mobile=mobile,
-            defaults={'name': name, 'is_active': True}
-        )
-        if name and not customer.name:
-            customer.name = name
-            customer.save(update_fields=['name'])
 
-        # Auto-link to POS Customer profile if matching phone exists
-        if not customer.linked_pos_customer:
-            pos_cust = POSCustomer.objects.filter(phone__icontains=mobile).first()
-            if pos_cust:
-                customer.linked_pos_customer = pos_cust
-                customer.save(update_fields=['linked_pos_customer'])
+class CustomerPasswordSetView(APIView):
+    """
+    Creates a new customer account (or completes password setup for a legacy OTP customer)
+    after WhatsApp OTP verification.
+    """
+    authentication_classes = []
+    permission_classes = []
 
-        token = customer.rotate_token()
-        customer_data = CustomerSerializer(customer).data
+    def post(self, request):
+        mobile = _normalize_indian_mobile(request.data.get('mobile', ''))
+        action_token = str(request.data.get('action_token', '')).strip()
+        password = request.data.get('password', '')
+        confirm_password = request.data.get('confirm_password', '')
+        name = str(request.data.get('name', '')).strip()[:255]
 
+        if not mobile or not action_token:
+            return Response(
+                {'detail': 'Mobile number and verification token are required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if password != confirm_password:
+            return Response(
+                {'detail': 'Passwords do not match.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        pw_error = _validate_customer_password(password, mobile=mobile)
+        if pw_error:
+            return Response({'detail': pw_error}, status=status.HTTP_400_BAD_REQUEST)
+
+        existing = Customer.objects.filter(mobile=mobile).first()
+        if existing and existing.has_usable_password():
+            return Response(
+                {'detail': 'An account with this mobile number already exists. Please sign in.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        with transaction.atomic():
+            if not PasswordActionToken.consume(action_token, mobile, 'register'):
+                return Response(
+                    {'detail': 'Verification session expired or invalid. Please verify OTP again.'},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
+
+            customer, _ = Customer.objects.get_or_create(
+                mobile=mobile,
+                defaults={'name': name, 'is_active': True},
+            )
+            if name and not customer.name:
+                customer.name = name
+            customer.set_password(password)
+            if not customer.linked_pos_customer:
+                pos_cust = POSCustomer.objects.filter(phone__icontains=mobile).first()
+                if pos_cust:
+                    customer.linked_pos_customer = pos_cust
+            customer.save()
+
+            token = CustomerSession.issue(customer)
+
+        return Response({
+            'message': 'Account created successfully.',
+            'token': token,
+            'customer': CustomerSerializer(customer).data,
+        }, status=status.HTTP_201_CREATED)
+
+
+class CustomerPasswordResetView(APIView):
+    """
+    Resets an existing customer's password after Forgot Password WhatsApp OTP verification,
+    logging out all other active devices before issuing a fresh session.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        mobile = _normalize_indian_mobile(request.data.get('mobile', ''))
+        action_token = str(request.data.get('action_token', '')).strip()
+        password = request.data.get('password', '')
+        confirm_password = request.data.get('confirm_password', '')
+
+        if not mobile or not action_token:
+            return Response(
+                {'detail': 'Mobile number and verification token are required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if password != confirm_password:
+            return Response(
+                {'detail': 'Passwords do not match.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        pw_error = _validate_customer_password(password, mobile=mobile)
+        if pw_error:
+            return Response({'detail': pw_error}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            if not PasswordActionToken.consume(action_token, mobile, 'reset'):
+                return Response(
+                    {'detail': 'Reset session expired or invalid. Please verify OTP again.'},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
+
+            customer = Customer.objects.filter(mobile=mobile, is_active=True).first()
+            if not customer:
+                return Response(
+                    {'detail': 'Account not found.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            customer.set_password(password)
+            customer.auth_token = None
+            customer.token_expires_at = None
+            customer.save(update_fields=['password_hash', 'password_set_at', 'auth_token', 'token_expires_at', 'updated_at'])
+
+            # Log out all devices on password reset, then issue fresh session for current device
+            customer.sessions.all().delete()
+            token = CustomerSession.issue(customer)
+
+        _clear_login_failures(mobile)
+
+        return Response({
+            'message': 'Password reset successfully. Signed out from all other devices.',
+            'token': token,
+            'customer': CustomerSerializer(customer).data,
+        })
+
+
+class CustomerPasswordLoginView(APIView):
+    """
+    Authenticates an existing customer using mobile number + password.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        mobile = _normalize_indian_mobile(request.data.get('mobile', ''))
+        password = request.data.get('password', '')
+
+        if not mobile or not isinstance(password, str) or not password:
+            return Response(
+                {'detail': 'Valid 10-digit mobile number and password are required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        client_ip = _get_trusted_client_ip(request)
+        allowed, retry_after, reject_msg = _check_login_rate_limits(mobile, client_ip)
+        if not allowed:
+            return Response(
+                {'detail': reject_msg, 'retry_after': retry_after},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={'Retry-After': str(retry_after)},
+            )
+
+        customer = Customer.objects.filter(mobile=mobile, is_active=True).first()
+        if not customer:
+            django_check_password(password, _DUMMY_PASSWORD_HASH)
+            _record_login_failure(mobile, client_ip, record_phone=False)
+            return Response(
+                {'detail': 'Invalid mobile number or password.'},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        if not customer.has_usable_password():
+            django_check_password(password, _DUMMY_PASSWORD_HASH)
+            return Response(
+                {
+                    'detail': 'No password set for this account yet. Please use Forgot Password to set one via WhatsApp.',
+                    'password_not_set': True,
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not customer.check_password(password):
+            locked, value = _record_login_failure(mobile, client_ip, record_phone=True)
+            if locked:
+                return Response(
+                    {
+                        'detail': 'Too many failed login attempts. Try again in 15 minutes or use Forgot Password.',
+                        'retry_after': value,
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                    headers={'Retry-After': str(value)},
+                )
+            return Response(
+                {'detail': 'Invalid mobile number or password.'},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        _clear_login_failures(mobile)
+        token = CustomerSession.issue(customer)
         return Response({
             'message': 'Logged in successfully.',
             'token': token,
-            'customer': customer_data,
+            'customer': CustomerSerializer(customer).data,
         })
 
 

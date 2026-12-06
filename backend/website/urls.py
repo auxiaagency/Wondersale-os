@@ -9,6 +9,9 @@ urlpatterns = [
     path('trending-searches/', views.TrendingSearchesPublicListView.as_view(), name='website-trending-searches-public'),
     path('auth/otp/request/', views.OTPRequestView.as_view(), name='website-otp-request'),
     path('auth/otp/verify/', views.OTPVerifyView.as_view(), name='website-otp-verify'),
+    path('auth/login/', views.CustomerPasswordLoginView.as_view(), name='website-password-login'),
+    path('auth/password/set/', views.CustomerPasswordSetView.as_view(), name='website-password-set'),
+    path('auth/password/reset/', views.CustomerPasswordResetView.as_view(), name='website-password-reset'),
     path('orders/', views.OrderCreateView.as_view(), name='website-order-create'),
     path('orders/track/<str:tracking_id>/', views.OrderTrackingView.as_view(), name='website-order-track'),
 

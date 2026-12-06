@@ -24,6 +24,8 @@ import {
   ChevronRight,
   X,
   User as UserIcon,
+  HelpCircle,
+  MessageCircle,
 } from "lucide-react";
 import { WondersaleLogo } from "@/components/ui/WondersaleLogo";
 import { GlobalHeader } from "@/components/layout/GlobalHeader";
@@ -41,6 +43,9 @@ export default function AccountPage() {
     phone: "9826012345",
     email: "rohit.verma@example.com",
   });
+  const [isNeedHelpOpen, setIsNeedHelpOpen] = useState(false);
+  const [isLanguageModalOpen, setIsLanguageModalOpen] = useState(false);
+  const [appLanguage, setAppLanguage] = useState<"English" | "Hindi">("English");
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [formName, setFormName] = useState("");
   const [formPhone, setFormPhone] = useState("");
@@ -59,6 +64,10 @@ export default function AccountPage() {
             phone: u.mobile || u.phone || prev.phone,
             email: u.email || prev.email,
           }));
+        }
+        const savedLang = localStorage.getItem("wondersale_language");
+        if (savedLang === "Hindi" || savedLang === "English") {
+          setAppLanguage(savedLang);
         }
       } catch (err) {
         console.error("Failed to read user from localStorage", err);
@@ -113,6 +122,10 @@ export default function AccountPage() {
         const merged = { ...existing, ...updated, mobile: cleanPhone };
         localStorage.setItem("wondersale_user", JSON.stringify(merged));
         window.dispatchEvent(new Event("wondersale_auth_change"));
+        const savedLang = localStorage.getItem("wondersale_language");
+        if (savedLang === "Hindi" || savedLang === "English") {
+          setAppLanguage(savedLang);
+        }
       } catch (err) {
         console.error("Failed to persist user profile", err);
       }
@@ -125,12 +138,12 @@ export default function AccountPage() {
 
   const initials = profile.name
     ? profile.name
-        .split(" ")
-        .map((p) => p[0])
-        .filter(Boolean)
-        .slice(0, 2)
-        .join("")
-        .toUpperCase()
+      .split(" ")
+      .map((p) => p[0])
+      .filter(Boolean)
+      .slice(0, 2)
+      .join("")
+      .toUpperCase()
     : "WS";
 
   return (
@@ -249,7 +262,7 @@ export default function AccountPage() {
             </div>
           </Link>
 
-          {/* Wishlist */}
+          {/* Favourites */}
           <Link
             href="/wishlist"
             className="bg-[#EFE0BC] p-3 sm:p-3.5 rounded-2xl border-2 border-[#680114] shadow-xs flex flex-col justify-between active:scale-95 transition-all hover:bg-[#E8D7B0]"
@@ -263,13 +276,16 @@ export default function AccountPage() {
               </span>
             </div>
             <div className="mt-3">
-              <div className="font-serif font-bold text-xs sm:text-sm text-[#680114]">Wishlist</div>
+              <div className="font-serif font-bold text-xs sm:text-sm text-[#680114]">Favourites</div>
               <div className="text-[11px] text-[#680114]/80 font-medium">Saved for later</div>
             </div>
           </Link>
 
           {/* Addresses */}
-          <div className="bg-[#EFE0BC] p-3 sm:p-3.5 rounded-2xl border-2 border-[#680114] shadow-xs flex flex-col justify-between">
+          <Link
+            href="/account/addresses"
+            className="bg-[#EFE0BC] p-3 sm:p-3.5 rounded-2xl border-2 border-[#680114] shadow-xs flex flex-col justify-between active:scale-95 transition-all hover:bg-[#E8D7B0]"
+          >
             <div className="flex items-center justify-between">
               <div className="w-8 h-8 rounded-xl bg-[#680114] flex items-center justify-center text-[#F6E9C8] shadow-2xs">
                 <Home className="h-4 w-4" />
@@ -288,134 +304,36 @@ export default function AccountPage() {
                   : "Standard Shipping"}
               </div>
             </div>
-          </div>
+          </Link>
 
-          {/* Wallet / Credits */}
-          <div className="bg-[#EFE0BC] p-3 sm:p-3.5 rounded-2xl border-2 border-[#680114] shadow-xs flex flex-col justify-between">
-            <div className="flex items-center justify-between">
+          {/* Need Help */}
+          <button
+            type="button"
+            onClick={() => setIsNeedHelpOpen(true)}
+            className="bg-[#EFE0BC] p-3 sm:p-3.5 rounded-2xl border-2 border-[#680114] shadow-xs flex flex-col justify-between active:scale-95 transition-all hover:bg-[#E8D7B0] cursor-pointer text-left"
+          >
+            <div className="flex items-center justify-between w-full">
               <div className="w-8 h-8 rounded-xl bg-[#680114] flex items-center justify-center text-[#F6E9C8] shadow-2xs">
-                <Wallet className="h-4 w-4" />
+                <HelpCircle className="h-4 w-4" />
               </div>
               <span className="text-[10px] font-serif font-bold text-[#680114] bg-[#F6E9C8] border border-[#680114]/30 px-1.5 py-0.5 rounded shadow-2xs">
-                3 Coupons
+                Support
               </span>
             </div>
             <div className="mt-3">
-              <div className="font-serif font-bold text-xs sm:text-sm text-[#680114]">₹350 Credits</div>
-              <div className="text-[11px] text-[#680114]/80 font-medium">Wondersale Pay Balance</div>
+              <div className="font-serif font-bold text-xs sm:text-sm text-[#680114]">Need Help?</div>
+              <div className="text-[11px] text-[#680114]/80 font-medium">Call or WhatsApp us</div>
             </div>
-          </div>
+          </button>
+
         </section>
 
-        {/* 4. ACTIVE IN-TRANSIT ORDER CARD */}
-        <section className="bg-[#EFE0BC] rounded-2xl p-4 border-2 border-[#680114] shadow-xs relative">
-          <div className="flex items-center justify-between pb-2.5 border-b-2 border-[#680114]/20">
-            <div className="flex items-center gap-1.5">
-              <span className="flex h-2.5 w-2.5 relative">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#680114] opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#680114]"></span>
-              </span>
-              <span className="font-serif font-bold text-xs sm:text-sm text-[#680114] tracking-tight">
-                Active Delivery
-              </span>
-              <span className="text-[11px] font-medium text-[#680114]/80">#WS-ORD-8921</span>
-            </div>
-            <span className="text-[10px] font-serif font-bold text-[#F6E9C8] bg-[#680114] px-2 py-0.5 rounded-full flex items-center gap-0.5 shadow-2xs">
-              <Zap className="h-3 w-3 fill-current" /> Express
-            </span>
-          </div>
-
-          {/* Description */}
-          <div className="py-3">
-            <p className="text-xs sm:text-sm font-serif font-bold text-[#680114] truncate">
-              Prestige 5L Cooker + Bajaj Electric Kettle
-            </p>
-            <p className="text-[11px] text-[#680114] font-bold mt-0.5">Expected Today by 4:30 PM</p>
-            <p className="text-[10px] text-[#680114]/80 font-medium">
-              Packed at Wondersale Fulfillment Hub
-            </p>
-          </div>
-
-          {/* Stepper Progress Bar */}
-          <div className="py-1">
-            <div className="relative flex items-center justify-between text-center">
-              <div className="absolute left-3 right-3 top-2.5 -translate-y-1/2 h-1 bg-[#F6E9C8] border border-[#680114]/30 z-0">
-                <div className="h-full bg-[#680114] rounded-full" style={{ width: "50%" }}></div>
-              </div>
-              <div className="relative z-10 flex flex-col items-center">
-                <div className="w-5 h-5 rounded-full bg-[#680114] text-[#F6E9C8] flex items-center justify-center text-[10px] font-bold border border-[#680114]">
-                  ✓
-                </div>
-                <span className="text-[9px] font-bold text-[#680114] mt-1">Confirmed</span>
-              </div>
-              <div className="relative z-10 flex flex-col items-center">
-                <div className="w-5 h-5 rounded-full bg-[#680114] text-[#F6E9C8] flex items-center justify-center text-[10px] font-bold ring-2 ring-[#680114]/30 border border-[#680114]">
-                  ⚡
-                </div>
-                <span className="text-[9px] font-bold text-[#680114] mt-1">Packed</span>
-              </div>
-              <div className="relative z-10 flex flex-col items-center">
-                <div className="w-5 h-5 rounded-full bg-[#F6E9C8] text-[#680114] border border-[#680114]/50 flex items-center justify-center text-[10px] font-bold">
-                  3
-                </div>
-                <span className="text-[9px] font-medium text-[#680114]/75 mt-1">On the way</span>
-              </div>
-              <div className="relative z-10 flex flex-col items-center">
-                <div className="w-5 h-5 rounded-full bg-[#F6E9C8] text-[#680114] border border-[#680114]/50 flex items-center justify-center text-[10px] font-bold">
-                  4
-                </div>
-                <span className="text-[9px] font-medium text-[#680114]/75 mt-1">Delivered</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Actions */}
-          <div className="flex items-center gap-2 mt-3 pt-2.5 border-t-2 border-[#680114]/20">
-            <Link
-              href="/track-order?orderId=WS-ORD-8921"
-              className="flex-1 bg-[#680114] hover:bg-[#88091E] text-[#F6E9C8] py-2 px-3 rounded-xl text-xs font-serif font-bold flex items-center justify-center gap-1 shadow-xs active:scale-95 transition-all"
-            >
-              <span>Track Live Delivery</span>
-              <ChevronRight className="h-4 w-4" />
-            </Link>
-          </div>
-        </section>
-
-        {/* 5. STORE PERKS */}
-        <section className="bg-[#EFE0BC] rounded-2xl p-4 border-2 border-[#680114] shadow-xs">
-          <div className="flex items-start justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-[#680114] flex items-center justify-center text-[#F6E9C8] shadow-2xs">
-                <Building className="h-4 w-4" />
-              </div>
-              <div>
-                <h3 className="font-serif font-bold text-xs sm:text-sm text-[#680114]">Retail Member Desk</h3>
-                <p className="text-[10px] text-[#680114]/80 font-medium">Exclusive Store Privileges</p>
-              </div>
-            </div>
-            <span className="text-[10px] font-serif font-bold text-[#680114] bg-[#F6E9C8] px-2.5 py-0.5 rounded-full border border-[#680114]/40 shadow-2xs">
-              Store Active
-            </span>
-          </div>
-          <div className="mt-3 bg-[#F6E9C8] rounded-xl p-3 text-xs text-[#680114] space-y-2 border border-[#680114]/30">
-            <div className="flex items-center gap-2 text-[11px] font-medium">
-              <Zap className="h-3.5 w-3.5 text-[#680114] shrink-0 fill-current" />
-              <span>
-                Free <strong>Express Delivery</strong> on eligible store orders
-              </span>
-            </div>
-            <div className="flex items-center gap-2 text-[11px] font-medium">
-              <Award className="h-3.5 w-3.5 text-[#680114] shrink-0" />
-              <span>
-                Exclusive member rewards &amp; instant warranty support
-              </span>
-            </div>
-          </div>
-        </section>
-
-        {/* 6. ACCOUNT SETTINGS LIST */}
+        {/* 4. ACCOUNT SETTINGS LIST */}
         <section className="bg-[#EFE0BC] rounded-2xl border-2 border-[#680114] shadow-xs overflow-hidden divide-y-2 divide-[#680114]/20">
-          <div className="flex items-center justify-between p-3.5 hover:bg-[#E8D7B0] transition-colors cursor-pointer">
+          <Link
+            href="/account/addresses"
+            className="flex items-center justify-between p-3.5 hover:bg-[#E8D7B0] transition-colors"
+          >
             <div className="flex items-center gap-3">
               <Home className="h-4 w-4 text-[#680114]" />
               <div>
@@ -426,53 +344,24 @@ export default function AccountPage() {
               </div>
             </div>
             <ChevronRight className="h-4 w-4 text-[#680114]" />
-          </div>
+          </Link>
 
-          <div className="flex items-center justify-between p-3.5 hover:bg-[#E8D7B0] transition-colors cursor-pointer">
-            <div className="flex items-center gap-3">
-              <CreditCard className="h-4 w-4 text-[#680114]" />
-              <div>
-                <div className="text-xs font-serif font-bold text-[#680114]">
-                  Payment Methods &amp; UPI
-                </div>
-                <div className="text-[10px] text-[#680114]/80 font-medium">
-                  PhonePe, Google Pay &amp; Cards
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="h-4 w-4 text-[#680114]" />
-          </div>
-
-          <div className="flex items-center justify-between p-3.5 hover:bg-[#E8D7B0] transition-colors cursor-pointer">
+          <button
+            type="button"
+            onClick={() => setIsLanguageModalOpen(true)}
+            className="w-full flex items-center justify-between p-3.5 hover:bg-[#E8D7B0] transition-colors cursor-pointer text-left"
+          >
             <div className="flex items-center gap-3">
               <Globe className="h-4 w-4 text-[#680114]" />
               <div>
                 <div className="text-xs font-serif font-bold text-[#680114]">App Language</div>
                 <div className="text-[10px] text-[#680114]/80 font-medium">
-                  English (हिंदी / Hindi available)
+                  {appLanguage === "Hindi" ? "हिंदी (Hindi)" : "English (हिंदी / Hindi available)"}
                 </div>
               </div>
             </div>
             <ChevronRight className="h-4 w-4 text-[#680114]" />
-          </div>
-
-          <Link
-            href="/shipping"
-            className="flex items-center justify-between p-3.5 hover:bg-[#E8D7B0] transition-colors"
-          >
-            <div className="flex items-center gap-3">
-              <Zap className="h-4 w-4 text-[#680114]" />
-              <div>
-                <div className="text-xs font-serif font-bold text-[#680114]">
-                  Shipping &amp; Delivery Coverage
-                </div>
-                <div className="text-[10px] text-[#680114]/80 font-medium">
-                  Express delivery zones &amp; shipping rules
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="h-4 w-4 text-[#680114]" />
-          </Link>
+          </button>
 
           <Link
             href="/returns"
@@ -485,7 +374,7 @@ export default function AccountPage() {
                   Returns &amp; Replacement
                 </div>
                 <div className="text-[10px] text-[#680114]/80 font-medium">
-                  7-Day doorstep replacement guarantee
+                  2-Day replacement for defects
                 </div>
               </div>
             </div>
@@ -493,7 +382,7 @@ export default function AccountPage() {
           </Link>
 
           <a
-            href="tel:07554209999"
+            href="tel:9755004996"
             className="flex items-center justify-between p-3.5 hover:bg-[#E8D7B0] transition-colors"
           >
             <div className="flex items-center gap-3">
@@ -502,7 +391,7 @@ export default function AccountPage() {
                 <div className="text-xs font-serif font-bold text-[#680114]">
                   Help &amp; 24/7 Support
                 </div>
-                <div className="text-[10px] text-[#680114]/80 font-medium">Call Support Desk: 0755-4209999</div>
+                <div className="text-[10px] text-[#680114]/80 font-medium">Call Support Desk: 9755004996</div>
               </div>
             </div>
             <ChevronRight className="h-4 w-4 text-[#680114]" />
@@ -512,7 +401,12 @@ export default function AccountPage() {
         {/* LOG OUT BUTTON */}
         <div className="pt-2 pb-4">
           <button
-            onClick={() => {
+            onClick={async () => {
+              try {
+                await fetch("/api/auth/logout", { method: "POST" });
+              } catch {
+                // ignore network errors on logout
+              }
               if (typeof window !== "undefined") {
                 localStorage.removeItem("wondersale_token");
                 localStorage.removeItem("token");
@@ -537,6 +431,140 @@ export default function AccountPage() {
         <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 bg-[#680114] text-[#F6E9C8] px-4 py-2.5 rounded-xl border-2 border-[#EFE0BC] shadow-lg flex items-center gap-2 text-xs font-serif font-bold animate-in fade-in slide-in-from-bottom duration-200">
           <Check className="h-4 w-4 text-emerald-400" />
           <span>{successToast}</span>
+        </div>
+      )}
+
+      {/* APP LANGUAGE MODAL POPUP */}
+      {isLanguageModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div
+            className="relative w-full max-w-sm bg-[#EFE0BC] border-2 border-[#680114] rounded-3xl p-5 sm:p-6 shadow-2xl text-[#680114] animate-in zoom-in-95 duration-200"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="app-language-title"
+          >
+            <div className="flex items-center justify-between pb-3 border-b-2 border-[#680114]/20">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-[#680114] text-[#F6E9C8] flex items-center justify-center shadow-2xs">
+                  <Globe className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 id="app-language-title" className="text-base font-serif font-extrabold text-[#680114] leading-tight">
+                    Choose App Language
+                  </h3>
+                  <p className="text-[11px] text-[#680114]/80 font-medium">
+                    Select your preferred language
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsLanguageModalOpen(false)}
+                className="p-1.5 rounded-xl hover:bg-[#680114]/10 text-[#680114] transition-colors cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2.5">
+              {(
+                [
+                  { id: "English", label: "English", sub: "Default storefront language" },
+                  { id: "Hindi", label: "हिंदी (Hindi)", sub: "हिन्दी भाषा में देखें" },
+                ] as const
+              ).map((lang) => {
+                const selected = appLanguage === lang.id;
+                return (
+                  <button
+                    key={lang.id}
+                    type="button"
+                    onClick={() => {
+                      setAppLanguage(lang.id);
+                      if (typeof window !== "undefined") {
+                        localStorage.setItem("wondersale_language", lang.id);
+                      }
+                      setIsLanguageModalOpen(false);
+                      setSuccessToast(`Language set to ${lang.label}`);
+                      setTimeout(() => setSuccessToast(""), 2500);
+                    }}
+                    className={`w-full flex items-center justify-between p-3.5 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                      selected
+                        ? "bg-[#680114] text-[#F6E9C8] border-[#680114]"
+                        : "bg-[#F6E9C8] text-[#680114] border-[#680114]/40 hover:border-[#680114]"
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs sm:text-sm font-serif font-bold">{lang.label}</div>
+                      <div
+                        className={`text-[10px] font-medium ${
+                          selected ? "text-[#F6E9C8]/80" : "text-[#680114]/75"
+                        }`}
+                      >
+                        {lang.sub}
+                      </div>
+                    </div>
+                    {selected && <Check className="h-4 w-4 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* NEED HELP MODAL POPUP */}
+      {isNeedHelpOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div
+            className="relative w-full max-w-sm bg-[#EFE0BC] border-2 border-[#680114] rounded-3xl p-5 sm:p-6 shadow-2xl text-[#680114] animate-in zoom-in-95 duration-200"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="need-help-title"
+          >
+            <div className="flex items-center justify-between pb-3 border-b-2 border-[#680114]/20">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-[#680114] text-[#F6E9C8] flex items-center justify-center shadow-2xs">
+                  <HelpCircle className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 id="need-help-title" className="text-base font-serif font-extrabold text-[#680114] leading-tight">
+                    Need Help?
+                  </h3>
+                  <p className="text-[11px] text-[#680114]/80 font-medium">
+                    Choose how you&apos;d like to reach us
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsNeedHelpOpen(false)}
+                className="p-1.5 rounded-xl hover:bg-[#680114]/10 text-[#680114] transition-colors cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2.5">
+              <a
+                href="tel:9755004996"
+                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#680114] hover:bg-[#88091E] text-[#F6E9C8] text-xs font-serif font-bold shadow-xs active:scale-95 transition-all"
+              >
+                <Phone className="h-4 w-4" />
+                <span>Call Right Now (9755004996)</span>
+              </a>
+              <a
+                href="https://wa.me/919755004996"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#1E824C] hover:bg-[#16653B] text-white text-xs font-serif font-bold shadow-xs active:scale-95 transition-all"
+              >
+                <MessageCircle className="h-4 w-4" />
+                <span>Message on WhatsApp</span>
+              </a>
+            </div>
+          </div>
         </div>
       )}
 

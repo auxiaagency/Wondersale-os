@@ -355,58 +355,58 @@ export default function HomePage() {
             <div className="grid grid-cols-5 md:hidden gap-1.5 items-start justify-items-center">
               {categories.length === 0 && !isPageDataLoaded
                 ? Array.from({ length: 5 }).map((_, idx) => (
-                    <div key={`cat-skel-${idx}`} className="flex flex-col items-center w-full px-0.5 py-1 animate-pulse">
-                      <div className="w-13 h-13 rounded-full bg-[#EFE0BC] border-2 border-[#680114]/20 shrink-0" />
-                      <div className="w-10 h-2.5 bg-[#EFE0BC] rounded mt-2" />
-                    </div>
-                  ))
+                  <div key={`cat-skel-${idx}`} className="flex flex-col items-center w-full px-0.5 py-1 animate-pulse">
+                    <div className="w-13 h-13 rounded-full bg-[#EFE0BC] border-2 border-[#680114]/20 shrink-0" />
+                    <div className="w-10 h-2.5 bg-[#EFE0BC] rounded mt-2" />
+                  </div>
+                ))
                 : categories.slice(0, 5).map((cat) => {
-                    const Icon = getCategoryIcon(cat.icon, cat.name);
-                    const targetSlug = cat.slug || String(cat.id);
-                    return (
-                      <Link
-                        key={cat.id}
-                        href={`/category/${targetSlug}`}
-                        className="flex flex-col items-center group w-full px-0.5 py-1 transition-transform active:scale-95 text-center"
-                      >
-                        <div className="w-13 h-13 rounded-full bg-transparent border-2 border-[#680114] flex items-center justify-center transition-all group-hover:bg-[#680114]/10 shadow-2xs shrink-0">
-                          <Icon className="w-5.5 h-5.5 text-[#680114] stroke-[2]" />
-                        </div>
-                        <span className="text-[11px] text-[#680114] text-center mt-1.5 line-clamp-2 leading-tight font-serif font-bold group-hover:text-[#680114] transition-colors h-[28px] flex items-start justify-center w-full">
-                          {cat.name}
-                        </span>
-                      </Link>
-                    );
-                  })}
+                  const Icon = getCategoryIcon(cat.icon, cat.name);
+                  const targetSlug = cat.slug || String(cat.id);
+                  return (
+                    <Link
+                      key={cat.id}
+                      href={`/category/${targetSlug}`}
+                      className="flex flex-col items-center group w-full px-0.5 py-1 transition-transform active:scale-95 text-center"
+                    >
+                      <div className="w-13 h-13 rounded-full bg-transparent border-2 border-[#680114] flex items-center justify-center transition-all group-hover:bg-[#680114]/10 shadow-2xs shrink-0">
+                        <Icon className="w-5.5 h-5.5 text-[#680114] stroke-[2]" />
+                      </div>
+                      <span className="text-[11px] text-[#680114] text-center mt-1.5 line-clamp-2 leading-tight font-serif font-bold group-hover:text-[#680114] transition-colors h-[28px] flex items-start justify-center w-full">
+                        {cat.name}
+                      </span>
+                    </Link>
+                  );
+                })}
             </div>
 
             {/* Desktop View: Full real categories evenly spaced without More button, showing full names */}
             <div className="hidden md:grid md:grid-cols-7 gap-3 lg:gap-6 items-start justify-items-center w-full">
               {categories.length === 0 && !isPageDataLoaded
                 ? Array.from({ length: 7 }).map((_, idx) => (
-                    <div key={`cat-skel-d-${idx}`} className="flex flex-col items-center w-full px-1 py-1 animate-pulse">
-                      <div className="w-15 h-15 rounded-full bg-[#EFE0BC] border-2 border-[#680114]/20 shadow-2xs" />
-                      <div className="w-16 h-3 bg-[#EFE0BC] rounded mt-2" />
-                    </div>
-                  ))
-                : categories.map((cat) => {
-                    const Icon = getCategoryIcon(cat.icon, cat.name);
-                    const targetSlug = cat.slug || String(cat.id);
-                    return (
-                      <Link
-                        key={cat.id}
-                        href={`/category/${targetSlug}`}
-                        className="flex flex-col items-center group w-full px-1 py-1 transition-transform hover:-translate-y-0.5 text-center"
-                      >
-                        <div className="w-15 h-15 rounded-full bg-transparent border-2 border-[#680114] flex items-center justify-center transition-all group-hover:bg-[#680114] group-hover:text-[#F6E9C8] shadow-2xs">
-                          <Icon className="w-6.5 h-6.5 text-[#680114] group-hover:text-[#F6E9C8] stroke-[2] transition-colors" />
-                        </div>
-                        <span className="text-xs lg:text-sm text-[#680114] text-center mt-2 font-serif font-bold group-hover:text-[#680114] transition-colors leading-tight line-clamp-2 max-w-[140px]">
-                          {cat.name}
-                        </span>
-                      </Link>
-                    );
-                  })}
+                  <div key={`cat-skel-d-${idx}`} className="flex flex-col items-center w-full px-1 py-1 animate-pulse">
+                    <div className="w-15 h-15 rounded-full bg-[#EFE0BC] border-2 border-[#680114]/20 shadow-2xs" />
+                    <div className="w-16 h-3 bg-[#EFE0BC] rounded mt-2" />
+                  </div>
+                ))
+                : categories.slice(0, 7).map((cat) => {
+                  const Icon = getCategoryIcon(cat.icon, cat.name);
+                  const targetSlug = cat.slug || String(cat.id);
+                  return (
+                    <Link
+                      key={cat.id}
+                      href={`/category/${targetSlug}`}
+                      className="flex flex-col items-center group w-full px-1 py-1 transition-transform hover:-translate-y-0.5 text-center"
+                    >
+                      <div className="w-15 h-15 rounded-full bg-transparent border-2 border-[#680114] flex items-center justify-center transition-all group-hover:bg-[#680114] group-hover:text-[#F6E9C8] shadow-2xs">
+                        <Icon className="w-6.5 h-6.5 text-[#680114] group-hover:text-[#F6E9C8] stroke-[2] transition-colors" />
+                      </div>
+                      <span className="text-xs lg:text-sm text-[#680114] text-center mt-2 font-serif font-bold group-hover:text-[#680114] transition-colors leading-tight line-clamp-2 max-w-[140px]">
+                        {cat.name}
+                      </span>
+                    </Link>
+                  );
+                })}
             </div>
           </section>
 
@@ -429,9 +429,8 @@ export default function HomePage() {
                 return (
                   <div
                     key={slide.id}
-                    className={`w-full transition-opacity duration-700 ease-in-out ${
-                    isActive ? "block opacity-100" : "hidden opacity-0"
-                    }`}
+                    className={`w-full transition-opacity duration-700 ease-in-out ${isActive ? "block opacity-100" : "hidden opacity-0"
+                      }`}
                   >
                     <div className="w-full relative flex flex-row items-center justify-between px-3.5 py-0 sm:px-6 sm:py-6 md:px-14 md:py-10 h-[143px] md:!h-auto md:!min-h-[310px] lg:!min-h-[340px] gap-2 sm:gap-4 md:gap-8">
                       {/* Left: Vertically centered container holding badge, titles, subtitle & button */}
@@ -522,11 +521,10 @@ export default function HomePage() {
                     type="button"
                     onClick={() => handleSelectSlide(idx)}
                     aria-label={`Go to slide ${idx + 1}`}
-                    className={`h-1 md:h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
-                      idx === currentSlide
-                        ? "w-4 md:w-5 bg-[#C51B26]"
-                        : "w-1 md:w-1.5 bg-white/40 hover:bg-white/70"
-                    }`}
+                    className={`h-1 md:h-1.5 rounded-full transition-all duration-300 cursor-pointer ${idx === currentSlide
+                      ? "w-4 md:w-5 bg-[#C51B26]"
+                      : "w-1 md:w-1.5 bg-white/40 hover:bg-white/70"
+                      }`}
                   />
                 ))}
               </div>
@@ -615,10 +613,10 @@ export default function HomePage() {
                     href={targetHref}
                     className="bg-[#F6E9C8] rounded-xl sm:rounded-2xl overflow-hidden shadow-2xs flex flex-col justify-between group hover:shadow-md transition-all border-2 border-[#680114]"
                   >
-                    <div className="w-full aspect-[2/1] sm:aspect-auto sm:h-36 relative overflow-hidden bg-[#F6E9C8] border-b border-[#680114]/30">
+                    <div className="w-full aspect-square relative overflow-hidden bg-[#F6E9C8] border-b border-[#680114]/30 rounded-2xl">
                       <img
                         alt={`${card.title} category`}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        className="w-full h-full object-cover rounded-2xl group-hover:scale-105 transition-transform duration-300"
                         src={card.image_url}
                       />
                       {card.badge && (
@@ -654,26 +652,26 @@ export default function HomePage() {
             products={
               bestSellers.length > 0
                 ? bestSellers.slice(0, 25).map((item, idx) => ({
-                    id: String(item.id),
-                    slug: String(item.uid || item.id),
-                    title: item.name,
-                    brand: "Wondersale",
-                    category: item.categories?.[0]?.name || "General",
-                    categorySlug: item.categories?.[0]?.name?.toLowerCase().replace(/\s+/g, "-") || "general",
-                    mrpPaise: Math.round(Number(item.mrp || item.selling_price || 0) * 100),
-                    sellingPricePaise: Math.round(Number(item.selling_price || 0) * 100),
-                    rating: 4.8,
-                    ratingCount: 50 + idx * 7,
-                    imageUrl: item.primary_image_url || (item.images?.[0]?.url) || "",
-                    inStock: Boolean(item.in_stock),
-                    stockCount: item.quantity || 10,
-                    bestsellerRank: `#${idx + 1} Best Seller`,
-                    badge: `#${idx + 1} Best Seller`,
-                    description: item.description || "Top rated customer favourite item directly from our store inventory.",
-                    variants: [{ capacity: "Standard", pricePaise: Math.round(Number(item.selling_price || 0) * 100), note: "" }],
-                    specs: [{ label: "Condition", value: "Brand New" }],
-                    reviews: [],
-                  }))
+                  id: String(item.id),
+                  slug: String(item.uid || item.id),
+                  title: item.name,
+                  brand: "Wondersale",
+                  category: item.categories?.[0]?.name || "General",
+                  categorySlug: item.categories?.[0]?.name?.toLowerCase().replace(/\s+/g, "-") || "general",
+                  mrpPaise: Math.round(Number(item.mrp || item.selling_price || 0) * 100),
+                  sellingPricePaise: Math.round(Number(item.selling_price || 0) * 100),
+                  rating: 4.8,
+                  ratingCount: 50 + idx * 7,
+                  imageUrl: item.primary_image_url || (item.images?.[0]?.url) || "",
+                  inStock: Boolean(item.in_stock),
+                  stockCount: item.quantity || 10,
+                  bestsellerRank: `#${idx + 1} Best Seller`,
+                  badge: `#${idx + 1} Best Seller`,
+                  description: item.description || "Top rated customer favourite item directly from our store inventory.",
+                  variants: [{ capacity: "Standard", pricePaise: Math.round(Number(item.selling_price || 0) * 100), note: "" }],
+                  specs: [{ label: "Condition", value: "Brand New" }],
+                  reviews: [],
+                }))
                 : []
             }
             onAddToCart={handleAddToCart}
@@ -694,25 +692,25 @@ export default function HomePage() {
             products={
               newArrivals.length > 0
                 ? newArrivals.slice(0, 25).map((item, idx) => ({
-                    id: String(item.id),
-                    slug: String(item.uid || item.id),
-                    title: item.name,
-                    brand: "Wondersale",
-                    category: item.categories?.[0]?.name || "General",
-                    categorySlug: item.categories?.[0]?.name?.toLowerCase().replace(/\s+/g, "-") || "general",
-                    mrpPaise: Math.round(Number(item.mrp || item.selling_price || 0) * 100),
-                    sellingPricePaise: Math.round(Number(item.selling_price || 0) * 100),
-                    rating: 4.9,
-                    ratingCount: 15 + idx * 4,
-                    imageUrl: item.primary_image_url || (item.images?.[0]?.url) || "",
-                    inStock: Boolean(item.in_stock),
-                    stockCount: item.quantity || 10,
-                    badge: "New Arrival",
-                    description: item.description || "Fresh arrival just added to our warehouse catalogue.",
-                    variants: [{ capacity: "Standard", pricePaise: Math.round(Number(item.selling_price || 0) * 100), note: "" }],
-                    specs: [{ label: "Condition", value: "Fresh Stock" }],
-                    reviews: [],
-                  }))
+                  id: String(item.id),
+                  slug: String(item.uid || item.id),
+                  title: item.name,
+                  brand: "Wondersale",
+                  category: item.categories?.[0]?.name || "General",
+                  categorySlug: item.categories?.[0]?.name?.toLowerCase().replace(/\s+/g, "-") || "general",
+                  mrpPaise: Math.round(Number(item.mrp || item.selling_price || 0) * 100),
+                  sellingPricePaise: Math.round(Number(item.selling_price || 0) * 100),
+                  rating: 4.9,
+                  ratingCount: 15 + idx * 4,
+                  imageUrl: item.primary_image_url || (item.images?.[0]?.url) || "",
+                  inStock: Boolean(item.in_stock),
+                  stockCount: item.quantity || 10,
+                  badge: "New Arrival",
+                  description: item.description || "Fresh arrival just added to our warehouse catalogue.",
+                  variants: [{ capacity: "Standard", pricePaise: Math.round(Number(item.selling_price || 0) * 100), note: "" }],
+                  specs: [{ label: "Condition", value: "Fresh Stock" }],
+                  reviews: [],
+                }))
                 : []
             }
             onAddToCart={handleAddToCart}

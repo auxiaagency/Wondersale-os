@@ -31,14 +31,41 @@ export function errorResponse(
 }
 
 // Zod schemas for API routes
+export const otpPurposeSchema = z.enum(["register", "reset"]).default("register");
+
 export const otpRequestSchema = z.object({
   mobile: z.string().regex(/^[6-9]\d{9}$/, "Please enter a valid 10-digit Indian mobile number"),
+  purpose: otpPurposeSchema,
 });
 
 export const otpVerifySchema = z.object({
   mobile: z.string().regex(/^[6-9]\d{9}$/, "Please enter a valid 10-digit Indian mobile number"),
   code: z.string().regex(/^\d{6}$/, "OTP must be exactly 6 numeric digits"),
+  purpose: otpPurposeSchema,
 });
+
+export const passwordLoginSchema = z.object({
+  mobile: z.string().regex(/^[6-9]\d{9}$/, "Please enter a valid 10-digit Indian mobile number"),
+  password: z.string().min(1, "Password is required").max(128),
+});
+
+export const passwordActionSchema = z
+  .object({
+    mobile: z.string().regex(/^[6-9]\d{9}$/, "Please enter a valid 10-digit Indian mobile number"),
+    actionToken: z.string().min(10, "Verification token is required"),
+    name: z.string().max(100).optional(),
+    password: z
+      .string()
+      .min(8, "Password must be at least 8 characters long")
+      .max(128, "Password must be 128 characters or fewer")
+      .regex(/[A-Za-z]/, "Password must contain at least one letter")
+      .regex(/\d/, "Password must contain at least one number"),
+    confirmPassword: z.string().min(1, "Please confirm your password"),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: "Passwords do not match",
+    path: ["confirmPassword"],
+  });
 
 export const pincodeCheckSchema = z.object({
   pincode: z

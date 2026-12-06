@@ -11,7 +11,15 @@ export async function GET() {
     if (!res.ok) {
       throw new Error(`Backend returned status ${res.status}`);
     }
-    const categories = await res.json();
+    const rawCategories = await res.json();
+    const categories = Array.isArray(rawCategories)
+      ? rawCategories
+          .filter((c: { is_active?: boolean }) => c.is_active !== false)
+          .sort(
+            (a: { display_order?: number; position?: number }, b: { display_order?: number; position?: number }) =>
+              (a.display_order ?? a.position ?? 0) - (b.display_order ?? b.position ?? 0)
+          )
+      : rawCategories;
     return successResponse(categories);
   } catch (error) {
     return errorResponse("Failed to fetch categories from backend", 500, "INTERNAL_ERROR", error);

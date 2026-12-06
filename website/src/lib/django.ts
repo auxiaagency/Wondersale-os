@@ -38,6 +38,18 @@ export interface WebsiteCategory {
   items_count: number;
 }
 
+export class DjangoApiError extends Error {
+  status: number;
+  data: Record<string, unknown>;
+
+  constructor(message: string, status: number, data: Record<string, unknown> = {}) {
+    super(message);
+    this.name = "DjangoApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
 export async function djangoFetch<T = unknown>(
   endpoint: string,
   options: RequestInit = {}
@@ -59,13 +71,17 @@ export async function djangoFetch<T = unknown>(
   if (!response.ok) {
     const errorText = await response.text();
     let errorDetail = `Django API returned HTTP ${response.status}`;
+    let parsedData: Record<string, unknown> = {};
     try {
       const parsed = JSON.parse(errorText);
-      errorDetail = parsed.detail || parsed.message || errorDetail;
+      if (parsed && typeof parsed === "object") {
+        parsedData = parsed as Record<string, unknown>;
+      }
+      errorDetail = (parsed.detail as string) || (parsed.message as string) || errorDetail;
     } catch {
       // ignore parse error
     }
-    throw new Error(errorDetail);
+    throw new DjangoApiError(errorDetail, response.status, parsedData);
   }
 
   return response.json();

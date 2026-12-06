@@ -1,5 +1,14 @@
 import { NextRequest } from "next/server";
 import { otpVerifySchema, successResponse, errorResponse } from "@/lib/api";
+import { djangoFetch } from "@/lib/django";
+import { buildDjangoErrorResponse } from "@/lib/auth-proxy";
+
+interface DjangoOtpVerifyResponse {
+  message: string;
+  mobile: string;
+  purpose: "register" | "reset";
+  action_token: string;
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -9,22 +18,20 @@ export async function POST(request: NextRequest) {
       return errorResponse(parsed.error.issues[0].message, 400, "INVALID_INPUT");
     }
 
-    const { mobile, code } = parsed.data;
+    const { mobile, code, purpose } = parsed.data;
 
-    // Verify against dev code or static test credentials
-    if (code !== "123456" && code !== "482910") {
-      return errorResponse("Invalid or expired OTP code", 401, "INVALID_OTP");
-    }
+    const djangoRes = await djangoFetch<DjangoOtpVerifyResponse>("/auth/otp/verify/", {
+      method: "POST",
+      body: JSON.stringify({ mobile, code, purpose }),
+    });
 
     return successResponse({
-      user: {
-        mobile,
-        role: "CUSTOMER",
-      },
-      message: "Phone number verified successfully",
-      token: "ws_session_token_placeholder",
+      mobile: djangoRes.mobile || mobile,
+      purpose: djangoRes.purpose || purpose,
+      actionToken: djangoRes.action_token,
+      message: djangoRes.message || "OTP verified. Please set your password.",
     });
   } catch (error) {
-    return errorResponse("Failed to verify OTP", 500, "INTERNAL_ERROR", error);
+    return buildDjangoErrorResponse(error, "Failed to verify OTP", "INVALID_OTP");
   }
 }

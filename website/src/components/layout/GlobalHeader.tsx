@@ -50,6 +50,7 @@ export const GlobalHeader: React.FC<GlobalHeaderProps> = ({
   const [pincodeError, setPincodeError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [userDisplayName, setUserDisplayName] = useState("");
 
   // Formatted Cart Count (e.g. 0, 5, 99, 99+)
   const displayCartCount = !isHydrated ? 0 : cartCount > 99 ? "99+" : cartCount;
@@ -57,15 +58,31 @@ export const GlobalHeader: React.FC<GlobalHeaderProps> = ({
   useEffect(() => {
     const checkAuth = () => {
       try {
+        const userRaw = localStorage.getItem("wondersale_user");
+        let parsedName = "";
+        if (userRaw) {
+          try {
+            const parsed = JSON.parse(userRaw);
+            const fullName = typeof parsed?.name === "string" ? parsed.name.trim() : "";
+            const firstName = fullName ? fullName.split(/\s+/)[0] : "";
+            parsedName =
+              firstName ||
+              (parsed?.mobile ? `+91 ${parsed.mobile}` : "");
+          } catch {
+            // ignore invalid JSON
+          }
+        }
         const hasToken = Boolean(
           localStorage.getItem("wondersale_token") ||
           localStorage.getItem("token") ||
-          localStorage.getItem("wondersale_user") ||
+          userRaw ||
           (typeof document !== "undefined" && document.cookie.includes("wondersale_token"))
         );
         setIsLoggedIn(hasToken);
+        setUserDisplayName(parsedName);
       } catch {
         setIsLoggedIn(false);
+        setUserDisplayName("");
       }
     };
 
@@ -190,11 +207,14 @@ export const GlobalHeader: React.FC<GlobalHeaderProps> = ({
             <div className="flex items-center gap-3 shrink-0">
               <Link
                 href={isLoggedIn ? "/account" : "/login"}
-                aria-label={isLoggedIn ? "My Profile" : "Login"}
-                className="group relative inline-flex items-center justify-center gap-2 px-4 h-10 rounded-2xl bg-[#F6E9C8] hover:bg-[#FAF3E0] text-[#5A0A10] border border-[#DFCBA0] transition-all shadow-md font-serif whitespace-nowrap"
+                aria-label={isLoggedIn ? (userDisplayName || "My Profile") : "Login"}
+                title={isLoggedIn ? (userDisplayName || "Profile") : "Login"}
+                className="group relative inline-flex items-center justify-center gap-2 px-4 h-10 rounded-2xl bg-[#F6E9C8] hover:bg-[#FAF3E0] text-[#5A0A10] border border-[#DFCBA0] transition-all shadow-md font-serif whitespace-nowrap max-w-[175px]"
               >
                 <User className="w-4.5 h-4.5 shrink-0 group-hover:scale-110 transition-transform stroke-[2.2]" />
-                <span className="text-base font-bold leading-normal translate-y-[-0.5px]">{isLoggedIn ? "Profile" : "Login"}</span>
+                <span className="text-base font-bold leading-normal translate-y-[-0.5px] truncate">
+                  {isLoggedIn ? (userDisplayName || "Profile") : "Login"}
+                </span>
               </Link>
 
               <Link
@@ -216,17 +236,23 @@ export const GlobalHeader: React.FC<GlobalHeaderProps> = ({
         {/* ======================================================== */}
         <div className="md:hidden">
           {/* Top Brand & Actions Cluster */}
-          <div className="px-4 pt-3 pb-2 flex items-center justify-between">
-            <WondersaleLogo size="sm" variant="dark" />
+          <div className="px-3 sm:px-4 pt-3 pb-2 flex items-center justify-between gap-2">
+            <div className="shrink-0">
+              <WondersaleLogo size="sm" variant="dark" />
+            </div>
 
             {/* Quick Actions (Account & Cart) */}
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
               <Link
-                href="/account"
-                aria-label="Account"
-                className="relative p-2 rounded-full text-[#F6E9C8] hover:bg-white/10 transition-colors"
+                href={isLoggedIn ? "/account" : "/login"}
+                aria-label={isLoggedIn ? (userDisplayName || "Account") : "Login"}
+                title={isLoggedIn ? (userDisplayName || "Account") : "Login"}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#F6E9C8]/15 hover:bg-[#F6E9C8]/25 text-[#F6E9C8] border border-[#F6E9C8]/30 transition-colors min-w-0 max-w-[130px]"
               >
-                <User className="w-5 h-5" />
+                <User className="w-4 h-4 shrink-0" />
+                <span className="text-xs font-serif font-bold truncate">
+                  {isLoggedIn ? (userDisplayName || "Account") : "Login"}
+                </span>
               </Link>
 
               <Link
