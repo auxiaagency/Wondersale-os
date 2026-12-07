@@ -13,6 +13,7 @@ export interface CartItem {
   mrpPaise: number;
   sellingPricePaise: number;
   quantity: number;
+  weightGrams?: number;
   inStock?: boolean;
   stockCount?: number;
   badge?: string;
@@ -61,7 +62,9 @@ interface StorefrontContextType {
   cartTotalPaise: number;
   addToCart: (item: Omit<CartItem, "quantity">, quantity?: number) => void;
   updateCartQuantity: (id: string, delta: number) => void;
-  syncCartStockCounts: (stockMap: Map<string, { inStock: boolean; stockCount: number }>) => void;
+  syncCartStockCounts: (
+    stockMap: Map<string, { inStock: boolean; stockCount: number; weightGrams?: number }>
+  ) => void;
   removeFromCart: (id: string) => void;
   clearCart: () => void;
 
@@ -281,13 +284,25 @@ export function StorefrontProvider({ children }: { children: React.ReactNode }) 
     });
   };
 
-  const syncCartStockCounts = (stockMap: Map<string, { inStock: boolean; stockCount: number }>) => {
+  const syncCartStockCounts = (
+    stockMap: Map<string, { inStock: boolean; stockCount: number; weightGrams?: number }>
+  ) => {
     setCart((prev) =>
       prev.map((item) => {
         const baseId = item.id.split("-")[0];
         const fresh = stockMap.get(baseId) || stockMap.get(item.slug);
-        if (fresh && (item.stockCount !== fresh.stockCount || item.inStock !== fresh.inStock)) {
-          return { ...item, inStock: fresh.inStock, stockCount: fresh.stockCount };
+        if (
+          fresh &&
+          (item.stockCount !== fresh.stockCount ||
+            item.inStock !== fresh.inStock ||
+            (fresh.weightGrams !== undefined && item.weightGrams !== fresh.weightGrams))
+        ) {
+          return {
+            ...item,
+            inStock: fresh.inStock,
+            stockCount: fresh.stockCount,
+            ...(fresh.weightGrams !== undefined ? { weightGrams: fresh.weightGrams } : {}),
+          };
         }
         return item;
       })

@@ -53,6 +53,7 @@ interface SuggestedProduct {
   brand?: string;
   mrpPaise: number;
   sellingPricePaise: number;
+  weightGrams?: number;
   inStock: boolean;
   imageUrl?: string;
   badge?: string;
@@ -67,6 +68,7 @@ interface ProductDetailData {
   categorySlug: string;
   mrpPaise: number;
   sellingPricePaise: number;
+  weightGrams?: number;
   inStock: boolean;
   stockCount: number;
   bestsellerRank?: string;
@@ -421,6 +423,7 @@ function ProductDetailContent() {
             categorySlug: p.categories?.[0]?.slug || "all",
             mrpPaise: mrpPaise > 0 ? mrpPaise : sellingPricePaise,
             sellingPricePaise: sellingPricePaise,
+            weightGrams: Number(p.weight || 0) || undefined,
             inStock: Boolean(p.in_stock ?? (p.quantity > 0)),
             stockCount: p.quantity || 0,
             imageUrl: primaryImage,
@@ -628,6 +631,7 @@ function ProductDetailContent() {
       specNote: undefined,
       mrpPaise: currentMrpPaise,
       sellingPricePaise: currentSellingPricePaise,
+      weightGrams: product.weightGrams,
       inStock: product.inStock,
       stockCount: product.stockCount,
       badge: undefined,
@@ -646,6 +650,7 @@ function ProductDetailContent() {
       specNote: undefined,
       mrpPaise: currentMrpPaise,
       sellingPricePaise: currentSellingPricePaise,
+      weightGrams: product.weightGrams,
       inStock: product.inStock,
       stockCount: product.stockCount,
       badge: undefined,

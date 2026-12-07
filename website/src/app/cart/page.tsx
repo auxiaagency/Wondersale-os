@@ -34,11 +34,18 @@ import { BottomTabBar } from "@/components/layout/BottomTabBar";
 import { formatPrice } from "@/lib/format";
 import { StockLevelBar } from "@/components/ui/StockLevelBar";
 import { useStorefront, CartItem, UserDeliveryAddress } from "@/context/StorefrontContext";
+import {
+  WeightBracketUpsell,
+  WeightBracketQuote,
+  WeightSuggestionItem,
+} from "@/components/cart/WeightBracketUpsell";
+import { calculateLocalWeightQuote } from "@/lib/shipping-brackets";
 
 export default function CartPage() {
   const router = useRouter();
   const {
     cart: items,
+    addToCart,
     updateCartQuantity,
     removeFromCart,
     syncCartStockCounts,
@@ -69,6 +76,8 @@ export default function CartPage() {
   const [paymentProcessing, setPaymentProcessing] = useState(false);
   const [selectedUpiApp, setSelectedUpiApp] = useState<"phonepe" | "gpay" | "paytm" | "qr">("phonepe");
   const [isProductsExpanded, setIsProductsExpanded] = useState(false);
+  const [shippingQuote, setShippingQuote] = useState<WeightBracketQuote | null>(null);
+  const [shippingLoading, setShippingLoading] = useState(false);
 
   // Sync fresh stock counts for items currently in cart
   React.useEffect(() => {
@@ -83,21 +92,27 @@ export default function CartPage() {
         const results = Array.isArray(json?.data) ? json.data : json?.data?.results || [];
         if (!results.length || !isMounted) return;
 
-        const stockMap = new Map<string, { inStock: boolean; stockCount: number }>();
+        const stockMap = new Map<string, { inStock: boolean; stockCount: number; weightGrams?: number }>();
         results.forEach((p: any) => {
           const qty = p.quantity !== undefined ? p.quantity : 10;
           const inStk = Boolean(p.in_stock ?? (qty > 0));
-          const val = { inStock: inStk, stockCount: qty };
+          const wt = p.weight !== undefined && p.weight !== null ? Number(p.weight) : undefined;
+          const val = { inStock: inStk, stockCount: qty, weightGrams: wt };
           stockMap.set(String(p.id), val);
           if (p.uid) stockMap.set(String(p.uid), val);
         });
 
-        // Check if any cart item has missing or mismatched stockCount
+        // Check if any cart item has missing or mismatched stockCount or weightGrams
         let needsUpdate = false;
         items.forEach((cartItem) => {
           const baseId = cartItem.id.split("-")[0];
           const fresh = stockMap.get(baseId) || stockMap.get(cartItem.slug);
-          if (fresh && (cartItem.stockCount !== fresh.stockCount || cartItem.inStock !== fresh.inStock)) {
+          if (
+            fresh &&
+            (cartItem.stockCount !== fresh.stockCount ||
+              cartItem.inStock !== fresh.inStock ||
+              (fresh.weightGrams !== undefined && cartItem.weightGrams !== fresh.weightGrams))
+          ) {
             needsUpdate = true;
           }
         });
@@ -170,8 +185,82 @@ export default function CartPage() {
   );
   const productDiscountPaise = Math.max(0, totalMrpPaise - totalSellingPaise);
   const appliedDiscountPaise = isCouponApplied ? couponDiscountPaise : 0;
-  const totalPayablePaise = Math.max(0, totalSellingPaise - appliedDiscountPaise);
+  const activePincode = deliveryAddress?.pincode || location.pincode || "462001";
+  const localWeightTotal = availableItems.reduce(
+    (acc, item) => acc + (Number(item.weightGrams || 0) * item.quantity),
+    0
+  );
+  const effectiveQuote: WeightBracketQuote | null =
+    shippingQuote ||
+    (localWeightTotal > 0
+      ? { ...calculateLocalWeightQuote(localWeightTotal, activePincode), suggestions: [] }
+      : null);
+  const shippingFeePaise = effectiveQuote?.shippingFeePaise ?? 0;
+  const totalPayablePaise = Math.max(0, totalSellingPaise - appliedDiscountPaise + shippingFeePaise);
   const totalSavingsPaise = productDiscountPaise + appliedDiscountPaise;
+
+  // Fetch authoritative NimbusPost weight-bracket quote + best-selling headroom suggestions
+  const cartSignature = availableItems
+    .map((it) => `${it.id}:${it.quantity}:${it.weightGrams || 0}`)
+    .join("|");
+
+  React.useEffect(() => {
+    if (availableItems.length === 0) {
+      setShippingQuote(null);
+      return;
+    }
+
+    let cancelled = false;
+    const fetchShippingQuote = async () => {
+      setShippingLoading(true);
+      try {
+        const res = await fetch("/api/shipping/quote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pincode: activePincode,
+            limit: 6,
+            items: availableItems.map((it) => ({
+              id: it.id.split("-")[0],
+              variantId: it.variantId,
+              slug: it.slug,
+              quantity: it.quantity,
+              weightGrams: it.weightGrams || 0,
+            })),
+          }),
+        });
+        const json = await res.json();
+        if (!cancelled && res.ok && json.success && json.data) {
+          setShippingQuote(json.data);
+        }
+      } catch {
+        // Keep local fallback quote
+      } finally {
+        if (!cancelled) setShippingLoading(false);
+      }
+    };
+
+    void fetchShippingQuote();
+    return () => {
+      cancelled = true;
+    };
+  }, [cartSignature, activePincode]);
+
+  const handleAddSuggestion = (item: WeightSuggestionItem) => {
+    addToCart({
+      id: item.id,
+      slug: item.slug,
+      title: item.title,
+      brand: "Wondersale",
+      variantLabel: `${Math.round(item.weightGrams)}g`,
+      mrpPaise: item.mrpPaise,
+      sellingPricePaise: item.sellingPricePaise,
+      weightGrams: item.weightGrams,
+      inStock: item.inStock ?? true,
+      stockCount: item.stockCount,
+      imageUrl: item.imageUrl,
+    });
+  };
 
   // Real Delivery milestone from store settings (Bhopal threshold ₹499; Pan-India ₹999)
   const isBhopal = location.city.toLowerCase() === "bhopal" || location.pincode.startsWith("462");
@@ -614,7 +703,11 @@ export default function CartPage() {
                   )}
                 </div>
 
-
+                <WeightBracketUpsell
+                  quote={effectiveQuote}
+                  loading={shippingLoading}
+                  onAddSuggestion={handleAddSuggestion}
+                />
               </div>
 
               {/* Right Column: Order Summary & Checkout */}
@@ -697,8 +790,19 @@ export default function CartPage() {
                       </div>
                     )}
                     <div className="flex justify-between text-[#680114]/80">
-                      <span>Delivery Fee</span>
-                      <span className="font-bold text-[#1E824C]">FREE</span>
+                      <span>
+                        Delivery Fee
+                        {effectiveQuote && effectiveQuote.currentWeightGrams > 0
+                          ? ` (${effectiveQuote.bracketLabel}, Zone ${effectiveQuote.zone})`
+                          : ""}
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          shippingFeePaise === 0 ? "text-[#1E824C]" : "text-[#680114]"
+                        }`}
+                      >
+                        {shippingFeePaise > 0 ? formatPrice(shippingFeePaise) : "FREE"}
+                      </span>
                     </div>
                     <div className="flex justify-between text-[#680114]/80">
                       <span>Packaging &amp; Handling</span>
@@ -1080,7 +1184,11 @@ export default function CartPage() {
                 )}
               </section>
 
-
+              <WeightBracketUpsell
+                quote={effectiveQuote}
+                loading={shippingLoading}
+                onAddSuggestion={handleAddSuggestion}
+              />
 
               {/* 4. SIMPLE COUPON ACCORDION / BOX */}
               <div className="bg-[#EFE0BC] rounded-2xl p-3.5 shadow-xs border border-[#DBC599]">
@@ -1143,8 +1251,19 @@ export default function CartPage() {
                     </div>
                   )}
                   <div className="flex justify-between">
-                    <span>Delivery Fee</span>
-                    <span className="font-bold text-[#1E824C]">FREE</span>
+                    <span>
+                      Delivery Fee
+                      {effectiveQuote && effectiveQuote.currentWeightGrams > 0
+                        ? ` (${effectiveQuote.bracketLabel})`
+                        : ""}
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        shippingFeePaise === 0 ? "text-[#1E824C]" : "text-[#680114]"
+                      }`}
+                    >
+                      {shippingFeePaise > 0 ? formatPrice(shippingFeePaise) : "FREE"}
+                    </span>
                   </div>
                   <div className="flex justify-between">
                     <span>Packaging &amp; Handling</span>

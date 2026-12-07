@@ -41,6 +41,7 @@ from .serializers import (
     WebsiteOrderSerializer,
 )
 from .meilisearch_service import get_meili_client, INDEX_NAME
+from .shipping_service import calculate_weight_bracket, get_best_selling_items_within_weight
 
 logger = logging.getLogger(__name__)
 
@@ -1117,6 +1118,7 @@ class OrderCreateView(APIView):
             tracking_id = generate_unique_code(prefix="TRK-", length=10)
 
             total_amount = Decimal('0.00')
+            total_weight_grams = Decimal('0.00')
             order_items_to_create = []
 
             for entry in items_data:
@@ -1138,6 +1140,8 @@ class OrderCreateView(APIView):
                 price = item.selling_price
                 line_total = price * qty
                 total_amount += line_total
+                if item.weight and item.weight > Decimal('0.00'):
+                    total_weight_grams += item.weight * qty
 
                 order_items_to_create.append({
                     'item': item,
@@ -1154,12 +1158,21 @@ class OrderCreateView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
+            dest_pincode = str(delivery_address.get('pincode', '462001')) if isinstance(delivery_address, dict) else '462001'
+            shipping_quote = calculate_weight_bracket(float(total_weight_grams), pincode=dest_pincode)
+            shipping_fee_dec = Decimal(str(shipping_quote['shipping_fee'])).quantize(Decimal('0.01'))
+            grand_total = total_amount + shipping_fee_dec if total_weight_grams > Decimal('0.00') else total_amount
+
             order = WebsiteOrder.objects.create(
                 order_number=order_number,
                 tracking_id=tracking_id,
                 customer=customer,
                 status='PENDING',
-                total_amount=total_amount,
+                total_amount=grand_total,
+                shipping_fee=shipping_fee_dec,
+                total_weight_grams=total_weight_grams.quantize(Decimal('0.01')),
+                shipping_zone=shipping_quote['zone'],
+                shipping_bracket_label=shipping_quote['bracket_label'],
                 delivery_address=delivery_address,
                 payment_method=payment_method,
                 payment_status='PAID' if payment_method == 'ONLINE' else 'PENDING',
@@ -1183,6 +1196,79 @@ class OrderCreateView(APIView):
             'order': serializer.data,
             'tracking_id': tracking_id,
         }, status=status.HTTP_201_CREATED)
+
+
+class ShippingQuoteAndSuggestionsView(APIView):
+    """
+    Calculates NimbusPost weight-bracket shipping fee for a cart and returns
+    top-selling in-stock products whose weight fits within the remaining bracket headroom.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        pincode = str(request.data.get('pincode', '462001')).strip()
+        items_data = request.data.get('items', [])
+        try:
+            limit = min(12, max(1, int(request.data.get('limit', 6))))
+        except (TypeError, ValueError):
+            limit = 6
+
+        if not isinstance(items_data, list):
+            items_data = []
+
+        total_weight_grams = 0.0
+        cart_item_ids = []
+
+        for entry in items_data:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                qty = max(0, int(entry.get('quantity', 1)))
+            except (TypeError, ValueError):
+                qty = 1
+            if qty <= 0:
+                continue
+
+            item_id = entry.get('item_id') or entry.get('id')
+            slug = entry.get('slug')
+            item = None
+            if item_id is not None:
+                if str(item_id).isdigit():
+                    item = Item.objects.filter(id=int(item_id), is_listed_on_website=True).first()
+                if not item:
+                    item = Item.objects.filter(uid=str(item_id), is_listed_on_website=True).first()
+            if not item and slug:
+                item = Item.objects.filter(uid=str(slug), is_listed_on_website=True).first()
+
+            if item:
+                cart_item_ids.append(item.id)
+                if item.weight and item.weight > Decimal('0.00'):
+                    total_weight_grams += float(item.weight) * qty
+            else:
+                try:
+                    fallback_wt = float(entry.get('weight_grams', 0) or 0)
+                    if fallback_wt > 0:
+                        total_weight_grams += fallback_wt * qty
+                except (TypeError, ValueError):
+                    pass
+
+        quote = calculate_weight_bracket(total_weight_grams, pincode=pincode)
+        suggestions = get_best_selling_items_within_weight(
+            max_weight_grams=quote['remaining_headroom_grams'],
+            exclude_item_ids=cart_item_ids,
+            limit=limit,
+        )
+        serialized_suggestions = PublicItemSerializer(
+            suggestions,
+            many=True,
+            context={'request': request},
+        ).data
+
+        return Response({
+            **quote,
+            'suggestions': serialized_suggestions,
+        })
 
 
 class OrderTrackingView(APIView):

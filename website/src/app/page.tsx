@@ -228,7 +228,7 @@ export default function HomePage() {
 
 
 
-  const handleAddToCart = (item: Partial<DemoProduct> & { id: string; slug: string; title: string; mrpPaise: number; sellingPricePaise: number; inStock?: boolean; stockCount?: number }) => {
+  const handleAddToCart = (item: Partial<DemoProduct> & { id: string; slug: string; title: string; mrpPaise: number; sellingPricePaise: number; weightGrams?: number; inStock?: boolean; stockCount?: number }) => {
     addToCart({
       id: item.id,
       slug: item.slug,
@@ -238,6 +238,7 @@ export default function HomePage() {
       specNote: undefined,
       mrpPaise: item.mrpPaise,
       sellingPricePaise: item.sellingPricePaise,
+      weightGrams: item.weightGrams,
       inStock: item.inStock ?? true,
       stockCount: item.stockCount,
       badge: undefined,
@@ -660,6 +661,7 @@ export default function HomePage() {
                   categorySlug: item.categories?.[0]?.name?.toLowerCase().replace(/\s+/g, "-") || "general",
                   mrpPaise: Math.round(Number(item.mrp || item.selling_price || 0) * 100),
                   sellingPricePaise: Math.round(Number(item.selling_price || 0) * 100),
+                  weightGrams: Number(item.weight || 0) || undefined,
                   rating: 4.8,
                   ratingCount: 50 + idx * 7,
                   imageUrl: item.primary_image_url || (item.images?.[0]?.url) || "",
@@ -700,6 +702,7 @@ export default function HomePage() {
                   categorySlug: item.categories?.[0]?.name?.toLowerCase().replace(/\s+/g, "-") || "general",
                   mrpPaise: Math.round(Number(item.mrp || item.selling_price || 0) * 100),
                   sellingPricePaise: Math.round(Number(item.selling_price || 0) * 100),
+                  weightGrams: Number(item.weight || 0) || undefined,
                   rating: 4.9,
                   ratingCount: 15 + idx * 4,
                   imageUrl: item.primary_image_url || (item.images?.[0]?.url) || "",

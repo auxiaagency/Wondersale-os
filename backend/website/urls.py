@@ -14,6 +14,7 @@ urlpatterns = [
     path('auth/password/reset/', views.CustomerPasswordResetView.as_view(), name='website-password-reset'),
     path('orders/', views.OrderCreateView.as_view(), name='website-order-create'),
     path('orders/track/<str:tracking_id>/', views.OrderTrackingView.as_view(), name='website-order-track'),
+    path('shipping/quote/', views.ShippingQuoteAndSuggestionsView.as_view(), name='website-shipping-quote'),
 
     path('hero-slides/', views.HeroSlidePublicListView.as_view(), name='website-hero-slides-public'),
     path('deals-of-the-day/', views.DealOfTheDayPublicListView.as_view(), name='website-deals-public'),

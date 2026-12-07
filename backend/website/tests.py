@@ -7,7 +7,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework import status
 
-from inventory.models import Store, Category, SubCategory, Item
+from inventory.models import Store, Category, SubCategory, Item, ItemImage
 from website.models import (
     Customer,
     CustomerOTP,
@@ -401,3 +401,140 @@ class WebsiteAPITests(TestCase):
         })
         self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
         self.assertEqual(patch_res.data['status'], 'CONFIRMED')
+
+    def test_weight_bracket_shipping_quote_and_suggestions(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from website.shipping_service import calculate_weight_bracket, resolve_shipping_zone
+
+        # 1. Verify zone mapping and bracket rates from NimbusPost chart
+        self.assertEqual(resolve_shipping_zone('462001'), 'A')
+        self.assertEqual(resolve_shipping_zone('452001'), 'B')
+        self.assertEqual(resolve_shipping_zone('400001'), 'C')
+        self.assertEqual(resolve_shipping_zone('302001'), 'D')
+        self.assertEqual(resolve_shipping_zone('781001'), 'E')
+
+        q250 = calculate_weight_bracket(250, '462001')
+        self.assertEqual(q250['bracket_key'], '250g')
+        self.assertEqual(q250['shipping_fee'], 28.35)
+
+        q350 = calculate_weight_bracket(350, '462001')
+        self.assertEqual(q350['bracket_key'], '500g')
+        self.assertEqual(q350['remaining_headroom_grams'], 150.0)
+        self.assertEqual(q350['shipping_fee'], 29.4)
+
+        q501 = calculate_weight_bracket(501, '462001')
+        self.assertEqual(q501['bracket_key'], '1kg')
+        self.assertEqual(q501['shipping_fee'], 61.95)
+
+        # 2. Seed weighted items with images (350g main item + 120g best seller + 200g too heavy + 100g out of stock)
+        img_bytes = b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;'
+        def make_img(name):
+            return SimpleUploadedFile(name, img_bytes, content_type='image/gif')
+
+        main_350g = Item.objects.create(
+            store=self.store,
+            name="Coffee Maker 350g",
+            uid="WT-350",
+            cost_price=Decimal("200.00"),
+            selling_price=Decimal("499.00"),
+            mrp=Decimal("599.00"),
+            quantity=10,
+            weight=Decimal("350.00"),
+            is_listed_on_website=True,
+        )
+        ItemImage.objects.create(item=main_350g, image=make_img("w350.gif"), is_primary=True)
+
+        fit_120g = Item.objects.create(
+            store=self.store,
+            name="Spice Jar 120g",
+            uid="WT-120",
+            cost_price=Decimal("50.00"),
+            selling_price=Decimal("120.00"),
+            mrp=Decimal("150.00"),
+            quantity=25,
+            weight=Decimal("120.00"),
+            is_listed_on_website=True,
+        )
+        ItemImage.objects.create(item=fit_120g, image=make_img("w120.gif"), is_primary=True)
+
+        heavy_200g = Item.objects.create(
+            store=self.store,
+            name="Heavy Bowl 200g",
+            uid="WT-200",
+            cost_price=Decimal("80.00"),
+            selling_price=Decimal("199.00"),
+            mrp=Decimal("249.00"),
+            quantity=20,
+            weight=Decimal("200.00"),
+            is_listed_on_website=True,
+        )
+        ItemImage.objects.create(item=heavy_200g, image=make_img("w200.gif"), is_primary=True)
+
+        oos_100g = Item.objects.create(
+            store=self.store,
+            name="Out of Stock Spoon 100g",
+            uid="WT-OOS",
+            cost_price=Decimal("30.00"),
+            selling_price=Decimal("80.00"),
+            mrp=Decimal("99.00"),
+            quantity=0,
+            weight=Decimal("100.00"),
+            is_listed_on_website=True,
+        )
+        ItemImage.objects.create(item=oos_100g, image=make_img("woos.gif"), is_primary=True)
+
+        with patch('inventory.dashboard_services.get_dashboard_analytics', return_value={
+            'best_selling_products': [
+                {'item_id': heavy_200g.id},
+                {'item_id': oos_100g.id},
+                {'item_id': fit_120g.id},
+            ]
+        }):
+            quote_res = self.client.post('/api/website/shipping/quote/', {
+                'pincode': '462001',
+                'items': [{'item_id': main_350g.id, 'quantity': 1}],
+                'limit': 6,
+            }, format='json')
+
+        self.assertEqual(quote_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(quote_res.data['bracket_key'], '500g')
+        self.assertEqual(quote_res.data['remaining_headroom_grams'], 150.0)
+        self.assertEqual(quote_res.data['shipping_fee'], 29.4)
+        suggestion_uids = [s['uid'] for s in quote_res.data['suggestions']]
+        self.assertEqual(suggestion_uids, ['WT-120'])
+        self.assertEqual(Decimal(str(quote_res.data['suggestions'][0]['weight'])), Decimal('120.00'))
+
+        # 3. Adding 120g suggestion keeps exact same delivery charge (₹29.40) and drops headroom to 30g
+        quote_after = self.client.post('/api/website/shipping/quote/', {
+            'pincode': '462001',
+            'items': [
+                {'item_id': main_350g.id, 'quantity': 1},
+                {'item_id': fit_120g.id, 'quantity': 1},
+            ],
+            'limit': 6,
+        }, format='json')
+        self.assertEqual(quote_after.status_code, status.HTTP_200_OK)
+        self.assertEqual(quote_after.data['current_weight_grams'], 470.0)
+        self.assertEqual(quote_after.data['remaining_headroom_grams'], 30.0)
+        self.assertEqual(quote_after.data['shipping_fee'], 29.4)
+
+        # 4. OrderCreateView persists shipping_fee, weight, zone, and adds shipping to total_amount
+        order_res = self.client.post('/api/website/orders/', {
+            'mobile': '9876543210',
+            'customer_name': 'Rahul Sharma',
+            'delivery_address': {
+                'address_line': 'MP Nagar',
+                'city': 'Bhopal',
+                'pincode': '462001',
+            },
+            'items': [
+                {'item_id': main_350g.id, 'quantity': 1},
+                {'item_id': fit_120g.id, 'quantity': 1},
+            ],
+            'payment_method': 'COD',
+        }, format='json')
+        self.assertEqual(order_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(Decimal(str(order_res.data['order']['shipping_fee'])), Decimal('29.40'))
+        self.assertEqual(Decimal(str(order_res.data['order']['total_weight_grams'])), Decimal('470.00'))
+        self.assertEqual(order_res.data['order']['shipping_zone'], 'A')
+        self.assertEqual(Decimal(str(order_res.data['order']['total_amount'])), Decimal('648.40'))

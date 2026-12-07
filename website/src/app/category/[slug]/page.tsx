@@ -50,6 +50,7 @@ interface ProductItem {
   subcategoryName?: string;
   mrpPaise: number;
   sellingPricePaise: number;
+  weightGrams?: number;
   stockQuantity: number;
   inStock: boolean;
   imageUrl?: string;
@@ -477,6 +478,7 @@ function CategoryContent() {
           subcategoryName: item.subcategories?.[0]?.name,
           mrpPaise: Math.round(Number(item.mrp || item.selling_price || 0) * 100),
           sellingPricePaise: Math.round(Number(item.selling_price || 0) * 100),
+          weightGrams: Number(item.weight || 0) || undefined,
           stockQuantity: item.quantity || 10,
           inStock: Boolean(item.in_stock),
           imageUrl: item.primary_image_url || item.images?.[0]?.url || "",
@@ -1201,6 +1203,7 @@ function CategoryContent() {
                             title: prod.name,
                             sellingPricePaise: prod.sellingPricePaise,
                             mrpPaise: prod.mrpPaise,
+                            weightGrams: prod.weightGrams,
                             inStock: prod.inStock,
                             stockCount: prod.stockQuantity,
                             imageUrl: prod.imageUrl,

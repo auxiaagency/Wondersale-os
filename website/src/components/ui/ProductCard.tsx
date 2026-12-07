@@ -174,9 +174,8 @@ export const ProductCard: React.FC<ProductCardProps> = ({
                   loading="lazy"
                   decoding="async"
                   draggable={false}
-                  className={`w-full h-full object-contain rounded-xl pointer-events-none select-none transition-transform duration-200 ${
-                    !inStock ? "opacity-60 contrast-95" : "group-hover:scale-105"
-                  }`}
+                  className={`w-full h-full object-contain rounded-xl pointer-events-none select-none transition-transform duration-200 ${!inStock ? "opacity-60 contrast-95" : "group-hover:scale-105"
+                    }`}
                 />
               ) : (
                 <div className="text-[#680114]/80 flex flex-col items-center">
@@ -192,9 +191,8 @@ export const ProductCard: React.FC<ProductCardProps> = ({
               loading="lazy"
               decoding="async"
               draggable={false}
-              className={`w-full h-full object-contain rounded-xl pointer-events-none select-none ${
-                !inStock ? "opacity-60 contrast-95" : ""
-              }`}
+              className={`w-full h-full object-contain rounded-xl pointer-events-none select-none ${!inStock ? "opacity-60 contrast-95" : ""
+                }`}
             />
           ) : (
             <div className="text-[#680114]/80 flex flex-col items-center">
