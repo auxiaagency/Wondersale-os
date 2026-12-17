@@ -36,7 +36,7 @@ export default function FragmanSalesInvoicesLedgerView({ storeConfig, refreshTic
   };
 
   return (
-    <div className="glass-panel" style={{ padding: '18px', borderRadius: 'var(--radius-xl)', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+    <div className="glass-panel fragman-station-root" style={{ padding: '18px', borderRadius: 'var(--radius-xl)', display: 'flex', flexDirection: 'column', gap: '14px' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', alignItems: 'center' }}>
         <h3 style={{ margin: 0, fontWeight: 800 }}>Fragman Sales Invoices Ledger</h3>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>

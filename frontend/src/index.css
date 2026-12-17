@@ -844,7 +844,9 @@ input[type=number] {
   body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) #root > div,
   body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .billing-view-root,
   body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .customers-view-root,
-  body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .ledger-view-root {
+  body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .ledger-view-root,
+  body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .fragman-shell-root,
+  body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .fragman-station-root {
     min-height: 0 !important;
     height: auto !important;
     max-height: none !important;
@@ -873,6 +875,8 @@ input[type=number] {
   body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .customer-history-modal-backdrop,
   body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .ledger-view-root > *:not(.receipt-modal-backdrop),
   body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .ledger-view-main-content,
+  body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .fragman-shell-root > *:not(:has(#printable-pos-receipt)),
+  body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) .fragman-station-root > *:not(:has(#printable-pos-receipt)),
   body:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label) #root > div > *:not(:has(#printable-pos-receipt, #printable-payout-voucher, #printable-shift-reconciliation-slip, #printable-barcode-label)),
   body:has(#printable-barcode-label) main,
   body:has(#printable-barcode-label) .inv-station-main,

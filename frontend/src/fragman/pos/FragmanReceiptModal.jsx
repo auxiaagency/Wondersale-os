@@ -39,7 +39,7 @@ export default function FragmanReceiptModal({
 
   const handleSavePdf = async () => {
     try {
-      const el = document.getElementById('fragman-printable-receipt');
+      const el = document.getElementById('printable-pos-receipt');
       await saveFragmanReceiptAsPdf(order.invoice_number || 'bill', el);
       showNotification?.('success', `Saved Fragman_Invoice_${order.invoice_number}.pdf`);
     } catch (err) {
@@ -50,7 +50,7 @@ export default function FragmanReceiptModal({
   const handleWhatsApp = async () => {
     setIsSendingWhatsApp(true);
     try {
-      const el = document.getElementById('fragman-printable-receipt');
+      const el = document.getElementById('printable-pos-receipt');
       const blob = el ? await generateFragmanReceiptPdfBlob(order.invoice_number, el) : null;
       await sendFragmanWhatsAppReceipt(order, blob, (fb) => {
         showNotification?.(fb.success ? 'success' : 'error', fb.message);
@@ -69,6 +69,7 @@ export default function FragmanReceiptModal({
 
   return (
     <div
+      className="receipt-modal-backdrop"
       style={{
         position: 'fixed',
         inset: 0,
@@ -83,6 +84,7 @@ export default function FragmanReceiptModal({
       onClick={onClose}
     >
       <div
+        className="receipt-modal-card"
         style={{
           width: '100%',
           maxWidth: '380px',
@@ -99,12 +101,12 @@ export default function FragmanReceiptModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          id="fragman-printable-receipt"
+          id="printable-pos-receipt"
           style={{
             width: '100%',
             maxWidth: '340px',
             margin: '0 auto',
-            padding: '12px 16px',
+            padding: '18px 16px 14px',
             fontFamily: "'Montserrat', sans-serif",
             fontWeight: 700,
             background: '#FFFFFF',
@@ -112,6 +114,8 @@ export default function FragmanReceiptModal({
             fontSize: '0.72rem',
             lineHeight: 1.35,
             boxSizing: 'border-box',
+            flex: 1,
+            minHeight: 0,
             overflowY: 'auto',
           }}
         >

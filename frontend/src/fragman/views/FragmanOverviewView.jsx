@@ -84,7 +84,7 @@ export default function FragmanOverviewView({ storeConfig, refreshTick, onNaviga
   const finishedByPerfume = overview?.finished_by_perfume || [];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+    <div className="fragman-station-root" style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
       {feedback && (
         <div
           className="glass-panel"

@@ -328,7 +328,7 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="fragman-station-root" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       {notification && (
         <div
           className="glass-panel"
@@ -672,8 +672,8 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
 
       {/* Closed Shift Audit Slip (Fragman Branded) */}
       {closedShiftSlip && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }} onClick={() => setClosedShiftSlip(null)}>
-          <div style={{ width: '360px', background: '#fff', color: '#000', padding: '18px', borderRadius: '16px' }} onClick={(e) => e.stopPropagation()}>
+        <div className="receipt-modal-backdrop" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }} onClick={() => setClosedShiftSlip(null)}>
+          <div id="printable-pos-receipt" className="receipt-modal-card" style={{ width: '360px', background: '#fff', color: '#000', padding: '18px', borderRadius: '16px' }} onClick={(e) => e.stopPropagation()}>
             <div style={{ textAlign: 'center', marginBottom: '10px' }}>
               <img src="/assets/fragman-wordmark.png" alt="FRAGMAN" style={{ height: '22px', margin: '0 auto 4px' }} />
               <div style={{ fontWeight: 800, fontSize: '0.78rem' }}>REGISTER SHIFT CLOSING SLIP</div>
@@ -741,8 +741,8 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
 
       {/* Payout Voucher Slip */}
       {payoutSlip && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }} onClick={() => setPayoutSlip(null)}>
-          <div style={{ width: '340px', background: '#fff', color: '#000', padding: '18px', borderRadius: '16px' }} onClick={(e) => e.stopPropagation()}>
+        <div className="receipt-modal-backdrop" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }} onClick={() => setPayoutSlip(null)}>
+          <div id="printable-pos-receipt" className="receipt-modal-card" style={{ width: '340px', background: '#fff', color: '#000', padding: '18px', borderRadius: '16px' }} onClick={(e) => e.stopPropagation()}>
             <div style={{ textAlign: 'center', marginBottom: '8px' }}>
               <img src="/assets/fragman-wordmark.png" alt="FRAGMAN" style={{ height: '20px', margin: '0 auto 4px' }} />
               <div style={{ fontWeight: 800, fontSize: '0.76rem' }}>COUNTER PAYOUT VOUCHER</div>

@@ -57,6 +57,7 @@ export default function FragmanShell({ currentUser, onBackToLauncher }) {
 
   return (
     <main
+      className="fragman-shell-root"
       style={{
         flex: 1,
         maxWidth: '1480px',

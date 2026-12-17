@@ -2,7 +2,7 @@
  * Fragman Receipt PDF Generator (isolated from Wondersale).
  */
 export async function generateFragmanReceiptPdfDoc(invoiceNumber = 'bill', targetElement = null) {
-  const element = targetElement || document.getElementById('fragman-printable-receipt');
+  const element = targetElement || document.getElementById('printable-pos-receipt') || document.getElementById('fragman-printable-receipt');
   if (!element) return null;
 
   const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([

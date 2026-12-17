@@ -70,7 +70,7 @@ export default function FragmanAccountsView({ currentUser, storeConfig, refreshT
   ];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="fragman-station-root" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <div className="glass-panel" style={{ padding: '10px 14px', borderRadius: 'var(--radius-xl)', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
         {tabs.map((t) => {
           const Icon = t.icon;
