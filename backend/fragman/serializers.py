@@ -6,6 +6,7 @@ from .models import (
     FragmanRawMaterialMovement,
     FragmanPerfumePreset,
     FragmanPresetIngredient,
+    FragmanPresetBottlePrice,
     FragmanProduct,
     FragmanProductionBatch,
     FragmanCustomer,
@@ -89,22 +90,54 @@ class FragmanProductSerializer(serializers.ModelSerializer):
         ).count()
 
 
+class FragmanPresetBottlePriceSerializer(serializers.ModelSerializer):
+    packaging_material_name = serializers.CharField(source='packaging_material.name', read_only=True, default='')
+
+    class Meta:
+        model = FragmanPresetBottlePrice
+        fields = ['id', 'bottle_size_ml', 'selling_price', 'mrp', 'packaging_material', 'packaging_material_name', 'is_active']
+
+
 class FragmanPerfumePresetSerializer(serializers.ModelSerializer):
     ingredients = FragmanPresetIngredientSerializer(many=True)
+    bottle_prices = FragmanPresetBottlePriceSerializer(many=True, required=False)
     bottle_products = FragmanProductSerializer(many=True, read_only=True)
     cost_per_ml = serializers.SerializerMethodField()
+    total_available_ml = serializers.SerializerMethodField()
+    in_store_ml = serializers.SerializerMethodField()
+    in_storage_ml = serializers.SerializerMethodField()
+    active_batches_count = serializers.SerializerMethodField()
 
     class Meta:
         model = FragmanPerfumePreset
         fields = [
-            'id', 'name', 'code', 'concentration_label', 'description',
-            'is_active', 'ingredients', 'bottle_products', 'cost_per_ml',
+            'id', 'name', 'code', 'uid', 'concentration_label', 'hsn_code', 'gst_rate', 'description',
+            'is_active', 'ingredients', 'bottle_prices', 'bottle_products', 'cost_per_ml',
+            'total_available_ml', 'in_store_ml', 'in_storage_ml', 'active_batches_count',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['created_at', 'updated_at']
 
     def get_cost_per_ml(self, obj):
         return str(obj.computed_cost_per_ml)
+
+    def _active_batches(self, obj):
+        return obj.production_batches.filter(
+            status=FragmanProductionBatch.STATUS_ACTIVE,
+            volume_remaining_ml__gt=0,
+        )
+
+    def get_total_available_ml(self, obj):
+        return float(sum((Decimal(b.volume_remaining_ml) for b in self._active_batches(obj)), Decimal('0.000')))
+
+    def get_in_store_ml(self, obj):
+        return float(sum((Decimal(b.volume_remaining_ml) for b in self._active_batches(obj).filter(location='store')), Decimal('0.000')))
+
+    def get_in_storage_ml(self, obj):
+        return float(sum((Decimal(b.volume_remaining_ml) for b in self._active_batches(obj).filter(location='storage')), Decimal('0.000')))
+
+    def get_active_batches_count(self, obj):
+        return self._active_batches(obj).count()
 
     def validate_ingredients(self, value):
         if not value:
@@ -128,13 +161,17 @@ class FragmanPerfumePresetSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         ingredients_data = validated_data.pop('ingredients')
+        bottle_prices_data = validated_data.pop('bottle_prices', [])
         preset = FragmanPerfumePreset.objects.create(**validated_data)
         for ing in ingredients_data:
             FragmanPresetIngredient.objects.create(preset=preset, **ing)
+        for bp in bottle_prices_data:
+            FragmanPresetBottlePrice.objects.create(preset=preset, **bp)
         return preset
 
     def update(self, instance, validated_data):
         ingredients_data = validated_data.pop('ingredients', None)
+        bottle_prices_data = validated_data.pop('bottle_prices', None)
         for attr, val in validated_data.items():
             setattr(instance, attr, val)
         instance.save()
@@ -142,6 +179,10 @@ class FragmanPerfumePresetSerializer(serializers.ModelSerializer):
             instance.ingredients.all().delete()
             for ing in ingredients_data:
                 FragmanPresetIngredient.objects.create(preset=instance, **ing)
+        if bottle_prices_data is not None:
+            instance.bottle_prices.all().delete()
+            for bp in bottle_prices_data:
+                FragmanPresetBottlePrice.objects.create(preset=instance, **bp)
         return instance
 
 

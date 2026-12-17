@@ -5,19 +5,21 @@ import {
   Trash2,
   Edit3,
   Play,
-  PackagePlus,
   AlertTriangle,
   CheckCircle2,
   X,
+  Store,
+  Archive,
 } from 'lucide-react';
 import {
   fetchFragmanPresets,
   createFragmanPreset,
   updateFragmanPreset,
   fetchFragmanRawMaterials,
-  createFragmanProduct,
   produceFragmanBatch,
 } from '../api/fragmanApi';
+
+const STANDARD_BOTTLE_SIZES = [10, 20, 30, 50, 100];
 
 export default function FragmanPresetsView({ refreshTick, onUpdated }) {
   const [presets, setPresets] = useState([]);
@@ -35,20 +37,15 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
     ingredients: [{ raw_material: '', percentage: '' }],
   });
 
-  // Add Bottle Size SKU Modal
-  const [bottleModalPreset, setBottleModalPreset] = useState(null);
-  const [bottleForm, setBottleForm] = useState({
-    name: '',
-    bottle_size_ml: '50',
-    selling_price: '',
-    mrp: '',
-    packaging_material: '',
-    gst_rate: '18',
-  });
+  // Smart Bottle-Size Pricing State (10ml, 20ml, 30ml, 50ml, 100ml)
+  const [bottlePrices, setBottlePrices] = useState({}); // { '10': '100', '20': '200', ... }
+  const [autoCalcActive, setAutoCalcActive] = useState(true);
+  const [anchorSize, setAnchorSize] = useState(null);
 
-  // Produce Batch Modal (Individual Bottles -> Separate Batch IDs)
+  // Produce Bulk Batch Modal (in ml)
   const [producePreset, setProducePreset] = useState(null);
-  const [allocations, setAllocations] = useState({}); // { productId: bottlesCount }
+  const [volumeMl, setVolumeMl] = useState('500');
+  const [produceLocation, setProduceLocation] = useState('store');
   const [produceNotes, setProduceNotes] = useState('');
   const [producing, setProducing] = useState(false);
 
@@ -100,6 +97,11 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
         { raw_material: defaultAlc ? String(defaultAlc.id) : '', percentage: '85' },
       ],
     });
+    const emptyPrices = {};
+    STANDARD_BOTTLE_SIZES.forEach((sz) => { emptyPrices[String(sz)] = ''; });
+    setBottlePrices(emptyPrices);
+    setAutoCalcActive(true);
+    setAnchorSize(null);
     setPresetModalOpen(true);
   };
 
@@ -114,12 +116,62 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
         percentage: String(ing.percentage),
       })),
     });
+    const loadedPrices = {};
+    STANDARD_BOTTLE_SIZES.forEach((sz) => { loadedPrices[String(sz)] = ''; });
+    (p.bottle_prices || []).forEach((bp) => {
+      const key = String(Number(bp.bottle_size_ml));
+      loadedPrices[key] = String(Number(bp.selling_price));
+    });
+    setBottlePrices(loadedPrices);
+    setAutoCalcActive(false); // Custom mode for existing presets so saved discounts aren't overwritten
+    setAnchorSize(null);
     setPresetModalOpen(true);
+  };
+
+  // Smart First-Field Auto-Calculation -> Switches to Custom Mode on 2nd field edit
+  const handleBottlePriceChange = (sizeMl, rawValue) => {
+    const key = String(sizeMl);
+    if (autoCalcActive && (anchorSize === null || anchorSize === key)) {
+      setAnchorSize(key);
+      const num = parseFloat(rawValue);
+      if (!rawValue || isNaN(num) || num <= 0) {
+        const cleared = {};
+        STANDARD_BOTTLE_SIZES.forEach((sz) => { cleared[String(sz)] = String(sz) === key ? rawValue : ''; });
+        setBottlePrices(cleared);
+        return;
+      }
+      const ratePerMl = num / sizeMl;
+      const next = {};
+      STANDARD_BOTTLE_SIZES.forEach((sz) => {
+        if (String(sz) === key) {
+          next[key] = rawValue;
+        } else {
+          const calc = ratePerMl * sz;
+          next[String(sz)] = Number.isInteger(calc) ? String(calc) : calc.toFixed(2);
+        }
+      });
+      setBottlePrices(next);
+    } else {
+      // Second different field edited -> disable auto-calculation permanently for this edit session
+      if (autoCalcActive) setAutoCalcActive(false);
+      setBottlePrices((prev) => ({ ...prev, [key]: rawValue }));
+    }
   };
 
   const handleSavePreset = async (e) => {
     e.preventDefault();
     try {
+      const bottlePricesPayload = STANDARD_BOTTLE_SIZES
+        .filter((sz) => {
+          const v = parseFloat(bottlePrices[String(sz)]);
+          return !isNaN(v) && v > 0;
+        })
+        .map((sz) => ({
+          bottle_size_ml: sz.toFixed(2),
+          selling_price: parseFloat(bottlePrices[String(sz)]).toFixed(2),
+          is_active: true,
+        }));
+
       const payload = {
         name: presetForm.name,
         concentration_label: presetForm.concentration_label,
@@ -128,6 +180,7 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
           raw_material: Number(i.raw_material),
           percentage: Number(i.percentage).toFixed(2),
         })),
+        bottle_prices: bottlePricesPayload,
       };
       if (editingPreset) {
         await updateFragmanPreset(editingPreset.id, payload);
@@ -144,72 +197,16 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
     }
   };
 
-  const openAddBottleModal = (preset) => {
-    setBottleModalPreset(preset);
-    setBottleForm({
-      name: `${preset.name} 50ml`,
-      bottle_size_ml: '50',
-      selling_price: '',
-      mrp: '',
-      packaging_material: '',
-      gst_rate: '18',
-    });
-  };
-
-  const handleSaveBottleSku = async (e) => {
-    e.preventDefault();
-    if (!bottleModalPreset) return;
-    try {
-      const sizeMl = parseFloat(bottleForm.bottle_size_ml || 50);
-      const estCost = (parseFloat(bottleModalPreset.cost_per_ml || 0) * sizeMl).toFixed(2);
-      await createFragmanProduct({
-        preset: bottleModalPreset.id,
-        name: bottleForm.name || `${bottleModalPreset.name} ${sizeMl}ml`,
-        bottle_size_ml: sizeMl.toFixed(2),
-        packaging_material: bottleForm.packaging_material ? Number(bottleForm.packaging_material) : null,
-        cost_price: estCost,
-        selling_price: Number(bottleForm.selling_price || 0).toFixed(2),
-        mrp: bottleForm.mrp ? Number(bottleForm.mrp).toFixed(2) : null,
-        gst_rate: Number(bottleForm.gst_rate || 18).toFixed(2),
-      });
-      setFeedback({ type: 'success', msg: `Added bottle SKU "${bottleForm.name}".` });
-      setBottleModalPreset(null);
-      loadData();
-      onUpdated?.();
-    } catch (err) {
-      setFeedback({ type: 'error', msg: err.message });
-    }
-  };
-
   const openProduceModal = (preset) => {
     setProducePreset(preset);
-    const initial = {};
-    (preset.bottle_products || []).forEach((bp) => {
-      initial[bp.id] = '';
-    });
-    setAllocations(initial);
+    setVolumeMl('500');
+    setProduceLocation('store');
     setProduceNotes('');
   };
 
-  // Live raw material deduction preview across selected bottle sizes
   const producePreview = useMemo(() => {
-    if (!producePreset) return { totalMl: 0, rows: [], hasShortfall: false, activeAllocations: [] };
-    const products = producePreset.bottle_products || [];
-    let totalMl = 0;
-    const activeAllocations = [];
-    const pkgCounts = new Map();
-
-    products.forEach((p) => {
-      const cnt = parseInt(allocations[p.id] || '0', 10);
-      if (cnt > 0) {
-        totalMl += cnt * parseFloat(p.bottle_size_ml || 0);
-        activeAllocations.push({ product: p, bottles_count: cnt });
-        if (p.packaging_material) {
-          pkgCounts.set(p.packaging_material, (pkgCounts.get(p.packaging_material) || 0) + cnt);
-        }
-      }
-    });
-
+    if (!producePreset) return { totalMl: 0, rows: [], hasShortfall: false };
+    const totalMl = Math.max(0, parseFloat(volumeMl) || 0);
     let hasShortfall = false;
     const rows = (producePreset.ingredients || []).map((ing) => {
       const reqMl = (totalMl * parseFloat(ing.percentage)) / 100;
@@ -225,42 +222,23 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
         short,
       };
     });
-
-    pkgCounts.forEach((cnt, pkgId) => {
-      const rm = rmMap.get(String(pkgId));
-      if (rm) {
-        const avail = parseFloat(rm.stock_qty || 0);
-        const short = cnt > avail;
-        if (short) hasShortfall = true;
-        rows.push({
-          name: rm.name,
-          percentage: 'Packaging',
-          required: cnt,
-          available: avail,
-          unit: rm.unit || 'pcs',
-          short,
-        });
-      }
-    });
-
-    return { totalMl, rows, hasShortfall, activeAllocations };
-  }, [producePreset, allocations, rmMap]);
+    return { totalMl, rows, hasShortfall };
+  }, [producePreset, volumeMl]);
 
   const handleProduceSubmit = async (e) => {
     e.preventDefault();
-    if (!producePreset || producePreview.activeAllocations.length === 0) return;
+    if (!producePreset || producePreview.totalMl <= 0) return;
     setProducing(true);
     try {
-      const payload = {
-        allocations: producePreview.activeAllocations.map((a) => ({
-          product_id: a.product.id,
-          bottles_count: a.bottles_count,
-        })),
+      const batch = await produceFragmanBatch(producePreset.id, {
+        volume_ml: producePreview.totalMl,
+        location: produceLocation,
         notes: produceNotes,
-      };
-      const res = await produceFragmanBatch(producePreset.id, payload);
-      const batchNames = (res.batches || []).map((b) => `${b.batch_number} (${b.product_name_snapshot} × ${b.bottles_produced})`).join(', ');
-      setFeedback({ type: 'success', msg: `Produced ${res.created_count} batch(es): ${batchNames}` });
+      });
+      setFeedback({
+        type: 'success',
+        msg: `Blended ${Number(batch.volume_produced_ml).toFixed(0)} ml of ${producePreset.name} (${batch.batch_number}).`,
+      });
       setProducePreset(null);
       loadData();
       onUpdated?.();
@@ -293,9 +271,9 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
       {/* Header */}
       <div className="glass-panel" style={{ padding: '16px 20px', borderRadius: 'var(--radius-xl)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800 }}>Perfume Presets &amp; Bottle Batch Blending</h2>
+          <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800 }}>Perfume Presets &amp; Bulk Blending</h2>
           <p style={{ margin: '4px 0 0', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-            Define oil &amp; alcohol % formulas, add individual bottle sizes (e.g. 50ml, 100ml, 10ml), and produce separate tracked batches.
+            Configure oil &amp; alcohol % formulas, set bottle-size prices (10/20/30/50/100 ml) for POS, and blend bulk fragrance batches in ml.
           </p>
         </div>
         <button type="button" className="btn btn-primary" onClick={openCreatePreset} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
@@ -309,7 +287,7 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
         <div style={{ padding: '40px', textAlign: 'center', color: 'var(--text-muted)' }}>Loading perfume presets...</div>
       ) : presets.length === 0 ? (
         <div className="glass-panel" style={{ padding: '48px', textAlign: 'center', borderRadius: 'var(--radius-xl)', color: 'var(--text-muted)' }}>
-          No perfume presets yet. Click <strong>New Perfume Preset</strong> to define e.g. IceFresh (15% Oil 1 + 85% Alcohol).
+          No perfume presets yet. Click <strong>New Perfume Preset</strong> to create IceFresh (15% Oil 1 + 85% Alcohol).
         </div>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: '16px' }}>
@@ -325,10 +303,10 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
                     </span>
                   </div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '3px', fontFamily: 'monospace' }}>
-                    {p.code} • Formula Cost: ₹{Number(p.cost_per_ml || 0).toFixed(2)}/ml
+                    {p.uid || p.code} • Cost: ₹{Number(p.cost_per_ml || 0).toFixed(2)}/ml • Stock: <strong style={{ color: '#38BDF8' }}>{Number(p.total_available_ml || 0).toFixed(0)} ml</strong>
                   </div>
                 </div>
-                <button type="button" className="btn btn-secondary" style={{ padding: '5px 8px' }} onClick={() => openEditPreset(p)} title="Edit Formula">
+                <button type="button" className="btn btn-secondary" style={{ padding: '5px 8px' }} onClick={() => openEditPreset(p)} title="Edit Preset & Prices">
                   <Edit3 size={14} />
                 </button>
               </div>
@@ -344,31 +322,17 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
                 ))}
               </div>
 
-              {/* Individual Bottle Sizes */}
+              {/* POS Bottle-Size Pricing Chips */}
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                  <span style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>Bottle Sizes</span>
-                  <button type="button" onClick={() => openAddBottleModal(p)} className="btn btn-secondary" style={{ padding: '3px 9px', fontSize: '0.74rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                    <PackagePlus size={12} />
-                    <span>Add Size</span>
-                  </button>
-                </div>
-                {(p.bottle_products || []).length === 0 ? (
-                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
-                    Add bottle sizes (e.g. 50ml, 100ml) to produce &amp; sell this perfume.
-                  </div>
+                <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', marginBottom: '6px', textTransform: 'uppercase' }}>POS Bottle Prices</div>
+                {(p.bottle_prices || []).length === 0 ? (
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>No bottle prices set. Click Edit to configure 10–100ml prices.</div>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    {p.bottle_products.map((bp) => (
-                      <div key={bp.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '7px 10px', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', fontSize: '0.82rem' }}>
-                        <div>
-                          <strong>{bp.name}</strong> ({Number(bp.bottle_size_ml)}ml)
-                          <span style={{ marginLeft: '8px', color: 'var(--text-muted)', fontSize: '0.74rem' }}>₹{Number(bp.selling_price).toFixed(0)}</span>
-                        </div>
-                        <span style={{ fontWeight: 700, color: bp.stock_qty > 0 ? '#34D399' : '#F87171' }}>
-                          {bp.stock_qty} btl
-                        </span>
-                      </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {p.bottle_prices.map((bp) => (
+                      <span key={bp.id} style={{ padding: '4px 9px', borderRadius: '999px', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', fontSize: '0.76rem', fontWeight: 700 }}>
+                        {Number(bp.bottle_size_ml)}ml: <span style={{ color: '#34D399' }}>₹{Number(bp.selling_price).toFixed(0)}</span>
+                      </span>
                     ))}
                   </div>
                 )}
@@ -377,12 +341,11 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={(p.bottle_products || []).length === 0}
                 onClick={() => openProduceModal(p)}
                 style={{ marginTop: 'auto', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
               >
                 <Play size={15} />
-                <span>Make / Produce Batch</span>
+                <span>Blend Bulk Batch (ml)</span>
               </button>
             </div>
           ))}
@@ -392,7 +355,7 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
       {/* Create / Edit Preset Modal */}
       {presetModalOpen && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
-          <form onSubmit={handleSavePreset} className="glass-panel" style={{ width: '100%', maxWidth: '580px', maxHeight: '90vh', overflowY: 'auto', padding: '24px', borderRadius: 'var(--radius-xl)', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <form onSubmit={handleSavePreset} className="glass-panel" style={{ width: '100%', maxWidth: '620px', maxHeight: '90vh', overflowY: 'auto', padding: '24px', borderRadius: 'var(--radius-xl)', display: 'flex', flexDirection: 'column', gap: '14px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <h3 style={{ margin: 0, fontWeight: 800 }}>{editingPreset ? 'Edit Perfume Preset' : 'New Perfume Preset'}</h3>
               <button type="button" onClick={() => setPresetModalOpen(false)} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}><X size={18} /></button>
@@ -460,12 +423,7 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
                     type="button"
                     className="btn btn-secondary"
                     disabled={presetForm.ingredients.length <= 1}
-                    onClick={() => {
-                      setPresetForm({
-                        ...presetForm,
-                        ingredients: presetForm.ingredients.filter((_, i) => i !== idx),
-                      });
-                    }}
+                    onClick={() => setPresetForm({ ...presetForm, ingredients: presetForm.ingredients.filter((_, i) => i !== idx) })}
                   >
                     <Trash2 size={14} />
                   </button>
@@ -482,8 +440,36 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
                 <span>Add Ingredient</span>
               </button>
 
-              <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface)', fontSize: '0.82rem' }}>
-                Estimated Formula Cost: <strong>₹{formulaCostPerMl.toFixed(2)} / ml</strong> (50ml ≈ ₹{(formulaCostPerMl * 50).toFixed(2)} • 100ml ≈ ₹{(formulaCostPerMl * 100).toFixed(2)})
+              <div style={{ marginTop: '8px', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface)', fontSize: '0.8rem' }}>
+                Formula Cost: <strong>₹{formulaCostPerMl.toFixed(2)} / ml</strong> (50ml ≈ ₹{(formulaCostPerMl * 50).toFixed(2)} • 100ml ≈ ₹{(formulaCostPerMl * 100).toFixed(2)})
+              </div>
+            </div>
+
+            {/* Smart Bottle-Size Pricing */}
+            <div style={{ padding: '12px 14px', borderRadius: 'var(--radius-lg)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
+                <label style={{ fontSize: '0.82rem', fontWeight: 700 }}>POS Bottle Selling Prices (₹)</label>
+                <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: autoCalcActive ? 'rgba(56,189,248,0.16)' : 'rgba(245,158,11,0.16)', color: autoCalcActive ? '#38BDF8' : '#FBBF24' }}>
+                  {autoCalcActive ? 'Auto-fill from 1st price' : 'Custom pricing mode'}
+                </span>
+              </div>
+              <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', marginBottom: '10px' }}>
+                Enter any 1st bottle price to auto-calculate all sizes proportionally; edit any 2nd size to customize discounted prices independently.
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '8px' }}>
+                {STANDARD_BOTTLE_SIZES.map((sz) => (
+                  <div key={sz}>
+                    <label style={{ fontSize: '0.74rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>{sz} ml</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="form-input"
+                      placeholder="₹"
+                      value={bottlePrices[String(sz)] ?? ''}
+                      onChange={(e) => handleBottlePriceChange(sz, e.target.value)}
+                    />
+                  </div>
+                ))}
               </div>
             </div>
 
@@ -495,121 +481,76 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
         </div>
       )}
 
-      {/* Add Bottle Size SKU Modal */}
-      {bottleModalPreset && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
-          <form onSubmit={handleSaveBottleSku} className="glass-panel" style={{ width: '100%', maxWidth: '460px', padding: '24px', borderRadius: 'var(--radius-xl)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <h3 style={{ margin: 0, fontWeight: 800 }}>Add Bottle Size for {bottleModalPreset.name}</h3>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-              <div>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Bottle Size (ml) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  required
-                  className="form-input"
-                  value={bottleForm.bottle_size_ml}
-                  onChange={(e) => setBottleForm({
-                    ...bottleForm,
-                    bottle_size_ml: e.target.value,
-                    name: `${bottleModalPreset.name} ${e.target.value}ml`,
-                  })}
-                />
-              </div>
-              <div>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>SKU Name *</label>
-                <input required className="form-input" value={bottleForm.name} onChange={(e) => setBottleForm({ ...bottleForm, name: e.target.value })} />
-              </div>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
-              <div>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Selling Price (₹) *</label>
-                <input type="number" step="0.01" required className="form-input" value={bottleForm.selling_price} onChange={(e) => setBottleForm({ ...bottleForm, selling_price: e.target.value })} />
-              </div>
-              <div>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>MRP (₹)</label>
-                <input type="number" step="0.01" className="form-input" value={bottleForm.mrp} onChange={(e) => setBottleForm({ ...bottleForm, mrp: e.target.value })} />
-              </div>
-              <div>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>GST %</label>
-                <input type="number" step="0.01" className="form-input" value={bottleForm.gst_rate} onChange={(e) => setBottleForm({ ...bottleForm, gst_rate: e.target.value })} />
-              </div>
-            </div>
-            <div>
-              <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Optional Empty Bottle Packaging (auto-deducted per bottle)</label>
-              <select className="form-select" value={bottleForm.packaging_material} onChange={(e) => setBottleForm({ ...bottleForm, packaging_material: e.target.value })}>
-                <option value="">None (Liquids only)</option>
-                {rawMaterials.filter((r) => r.material_type === 'packaging').map((r) => (
-                  <option key={r.id} value={r.id}>{r.name} ({Number(r.stock_qty)} pcs)</option>
-                ))}
-              </select>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-              <button type="button" className="btn btn-secondary" onClick={() => setBottleModalPreset(null)}>Cancel</button>
-              <button type="submit" className="btn btn-primary">Add Bottle SKU</button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Produce Batch Modal */}
+      {/* Blend Bulk Batch Modal (ml) */}
       {producePreset && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
-          <form onSubmit={handleProduceSubmit} className="glass-panel" style={{ width: '100%', maxWidth: '580px', maxHeight: '90vh', overflowY: 'auto', padding: '24px', borderRadius: 'var(--radius-xl)', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <form onSubmit={handleProduceSubmit} className="glass-panel" style={{ width: '100%', maxWidth: '520px', padding: '24px', borderRadius: 'var(--radius-xl)', display: 'flex', flexDirection: 'column', gap: '14px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
-                <h3 style={{ margin: 0, fontWeight: 800 }}>Make / Produce Batch: {producePreset.name}</h3>
+                <h3 style={{ margin: 0, fontWeight: 800 }}>Blend Bulk Batch: {producePreset.name}</h3>
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  Each bottle size gets its own separate Batch ID and inventory credit.
+                  Creates 1 tracked bulk batch in ml. Bottles are selected at POS billing.
                 </div>
               </div>
               <button type="button" onClick={() => setProducePreset(null)} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}><X size={18} /></button>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <label style={{ fontSize: '0.82rem', fontWeight: 700 }}>Enter Bottles Made Per Size:</label>
-              {(producePreset.bottle_products || []).map((bp) => {
-                const cnt = parseInt(allocations[bp.id] || '0', 10) || 0;
-                return (
-                  <div key={bp.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 12px', borderRadius: 'var(--radius-lg)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}>
-                    <div>
-                      <div style={{ fontWeight: 700 }}>{bp.name}</div>
-                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                        {Number(bp.bottle_size_ml)}ml per bottle • Total: {(cnt * Number(bp.bottle_size_ml)).toFixed(1)} ml
-                      </div>
-                    </div>
-                    <input
-                      type="number"
-                      min="0"
-                      className="form-input"
-                      style={{ width: '110px', textAlign: 'right', fontWeight: 700 }}
-                      placeholder="0 bottles"
-                      value={allocations[bp.id] ?? ''}
-                      onChange={(e) => setAllocations({ ...allocations, [bp.id]: e.target.value })}
-                    />
-                  </div>
-                );
-              })}
+            <div>
+              <label style={{ fontSize: '0.8rem', fontWeight: 700, display: 'block', marginBottom: '6px' }}>Volume to Blend (ml) *</label>
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
+                {[100, 250, 500, 1000].map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setVolumeMl(String(v))}
+                    className={Number(volumeMl) === v ? 'btn btn-primary' : 'btn btn-secondary'}
+                    style={{ padding: '5px 10px', fontSize: '0.78rem' }}
+                  >
+                    {v} ml
+                  </button>
+                ))}
+              </div>
+              <input
+                type="number"
+                step="0.001"
+                required
+                className="form-input"
+                value={volumeMl}
+                onChange={(e) => setVolumeMl(e.target.value)}
+                placeholder="Enter ml (e.g. 500)"
+              />
             </div>
 
-            {/* Deduction Preview */}
+            <div>
+              <label style={{ fontSize: '0.8rem', fontWeight: 700, display: 'block', marginBottom: '6px' }}>Initial Location</label>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button type="button" onClick={() => setProduceLocation('store')} className={produceLocation === 'store' ? 'btn btn-primary' : 'btn btn-secondary'} style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+                  <Store size={15} /> In Store
+                </button>
+                <button type="button" onClick={() => setProduceLocation('storage')} className={produceLocation === 'storage' ? 'btn btn-primary' : 'btn btn-secondary'} style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+                  <Archive size={15} /> In Storage
+                </button>
+              </div>
+            </div>
+
+            {/* Raw Material Deduction Preview */}
             <div style={{ padding: '12px 14px', borderRadius: 'var(--radius-lg)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '0.82rem', fontWeight: 700 }}>
-                <span>Raw Material Deduction Preview</span>
-                <span>Total Volume: {producePreview.totalMl.toFixed(1)} ml</span>
+                <span>Raw Material Deduction</span>
+                <span>{producePreview.totalMl.toFixed(0)} ml</span>
               </div>
               {producePreview.rows.map((r, idx) => (
                 <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', padding: '4px 0', color: r.short ? '#F87171' : 'var(--text-primary)' }}>
-                  <span>{r.name} ({r.percentage}{r.percentage !== 'Packaging' ? '%' : ''})</span>
+                  <span>{r.name} ({r.percentage}%)</span>
                   <span style={{ fontWeight: 700 }}>
-                    -{r.required.toFixed(r.unit === 'pcs' ? 0 : 2)} {r.unit} (Have: {r.available.toFixed(r.unit === 'pcs' ? 0 : 2)})
+                    -{r.required.toFixed(2)} {r.unit} (Have: {r.available.toFixed(1)})
                   </span>
                 </div>
               ))}
               {producePreview.hasShortfall && (
                 <div style={{ marginTop: '8px', display: 'flex', alignItems: 'center', gap: '6px', color: '#F87171', fontSize: '0.8rem', fontWeight: 700 }}>
                   <AlertTriangle size={14} />
-                  <span>Insufficient raw materials to produce this quantity.</span>
+                  <span>Insufficient raw materials to blend {producePreview.totalMl} ml.</span>
                 </div>
               )}
             </div>
@@ -624,11 +565,11 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={producing || producePreview.hasShortfall || producePreview.activeAllocations.length === 0}
+                disabled={producing || producePreview.hasShortfall || producePreview.totalMl <= 0}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               >
                 <CheckCircle2 size={15} />
-                <span>{producing ? 'Producing...' : 'Confirm & Deduct Raw Materials'}</span>
+                <span>{producing ? 'Blending...' : 'Confirm & Deduct Raw Materials'}</span>
               </button>
             </div>
           </form>

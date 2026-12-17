@@ -16,6 +16,7 @@ from .models import (
     FragmanRawMaterial,
     FragmanRawMaterialMovement,
     FragmanPerfumePreset,
+    FragmanPresetBottlePrice,
     FragmanProduct,
     FragmanProductionBatch,
     FragmanCustomer,
@@ -45,7 +46,7 @@ from .serializers import (
     FragmanOwnerExpenseRecordSerializer,
 )
 from .permissions import HasFragmanAccess, is_fragman_admin_or_owner, is_fragman_head_cashier_or_owner
-from .services.production import produce_perfume_batches, reverse_production_batch
+from .services.production import produce_perfume_batch, reverse_production_batch
 from .services.analytics import compute_fragman_financial_analysis, compute_fragman_product_analytics
 from .whatsapp_service import send_fragman_whatsapp_receipt
 
@@ -93,7 +94,7 @@ class FragmanOverviewView(APIView):
 
         active_batches = FragmanProductionBatch.objects.filter(
             status=FragmanProductionBatch.STATUS_ACTIVE,
-            bottles_remaining__gt=0,
+            volume_remaining_ml__gt=0,
         )
         finished_oil_ml = Decimal('0.000')
         in_store_ml = Decimal('0.000')
@@ -101,7 +102,7 @@ class FragmanOverviewView(APIView):
         by_perfume = {}
 
         for b in active_batches:
-            rem_ml = Decimal(b.bottles_remaining) * Decimal(b.bottle_size_ml_snapshot)
+            rem_ml = Decimal(b.volume_remaining_ml or 0)
             finished_oil_ml += rem_ml
             if b.location == FragmanProductionBatch.LOCATION_STORAGE:
                 in_storage_ml += rem_ml
@@ -303,32 +304,54 @@ class FragmanPerfumePresetViewSet(viewsets.ModelViewSet):
     serializer_class = FragmanPerfumePresetSerializer
 
     def get_queryset(self):
-        qs = FragmanPerfumePreset.objects.prefetch_related('ingredients__raw_material', 'bottle_products').all()
+        qs = FragmanPerfumePreset.objects.prefetch_related('ingredients__raw_material', 'bottle_prices__packaging_material', 'bottle_products').all()
         search = (self.request.query_params.get('search') or '').strip()
         if search:
-            qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search))
+            qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search) | Q(uid__icontains=search))
         return qs
 
     @action(detail=True, methods=['post'])
     def produce(self, request, pk=None):
         """
-        Produces individual bottle batches for this perfume preset.
-        Deducts exact % of oils & alcohol (and optional bottle packaging) atomically,
-        and creates a separate FragmanProductionBatch per bottle size.
+        Blends bulk fragrance liquid in ml for this preset, deducting exact ml
+        from raw materials (oils, alcohol, additives) and creating 1 bulk batch.
         """
-        allocations = request.data.get('allocations', [])
+        volume_ml = request.data.get('volume_ml')
+        location = request.data.get('location', FragmanProductionBatch.LOCATION_STORE)
         notes = request.data.get('notes', '')
         staff = getattr(request, 'staff_member', None)
-        batches = produce_perfume_batches(
+        batch = produce_perfume_batch(
             preset_id=pk,
-            allocations=allocations,
+            volume_ml=volume_ml,
+            location=location,
             staff=staff,
             notes=notes,
         )
-        return Response({
-            'created_count': len(batches),
-            'batches': FragmanProductionBatchSerializer(batches, many=True).data,
-        }, status=status.HTTP_201_CREATED)
+        return Response(FragmanProductionBatchSerializer(batch).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['get'])
+    def batches(self, request, pk=None):
+        """Returns active bulk batches for this fragrance preset (used by POS Batch Selection Popup)."""
+        batches = (
+            FragmanProductionBatch.objects
+            .filter(
+                preset_id=pk,
+                status=FragmanProductionBatch.STATUS_ACTIVE,
+                volume_remaining_ml__gt=0,
+            )
+            .order_by('made_at', 'id')
+        )
+        return Response(FragmanProductionBatchSerializer(batches, many=True).data)
+
+    @action(detail=False, methods=['get'], url_path='by-uid')
+    def by_uid(self, request):
+        uid = (request.query_params.get('uid') or '').strip()
+        if not uid:
+            return Response({"detail": "UID is required."}, status=status.HTTP_400_BAD_REQUEST)
+        preset = FragmanPerfumePreset.objects.filter(Q(uid__iexact=uid) | Q(code__iexact=uid), is_active=True).first()
+        if not preset:
+            return Response({"detail": f"No Fragman fragrance found for '{uid}'."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(FragmanPerfumePresetSerializer(preset).data)
 
 
 class FragmanProductionBatchViewSet(viewsets.ReadOnlyModelViewSet):
@@ -573,77 +596,102 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
             seq = FragmanSequence.get_next_val(f'seq_FRG_INV_{today_str}')
             invoice_number = f"FRG-INV-{today_str}-{seq:04d}"
 
-            product_ids = sorted({int(row['product_id']) for row in items_payload})
+            preset_ids = sorted({int(row['preset_id']) for row in items_payload if row.get('preset_id')})
             batch_ids = sorted({int(row['batch_id']) for row in items_payload if row.get('batch_id')})
 
-            products_map = {
+            presets_map = {
                 p.id: p
-                for p in FragmanProduct.objects.select_for_update().select_related('preset').filter(id__in=product_ids).order_by('id')
+                for p in FragmanPerfumePreset.objects.prefetch_related('bottle_prices').filter(id__in=preset_ids)
             }
             batches_map = {
                 b.id: b
-                for b in FragmanProductionBatch.objects.select_for_update().filter(id__in=batch_ids).order_by('id')
+                for b in FragmanProductionBatch.objects.select_for_update().select_related('preset').filter(id__in=batch_ids).order_by('id')
             }
 
             subtotal = Decimal('0.00')
             line_records = []
 
             for row in items_payload:
-                pid = int(row['product_id'])
                 qty = int(row.get('quantity', 1))
                 if qty <= 0:
                     raise ValidationError({"items": "Item quantity must be at least 1."})
-                prod = products_map.get(pid)
-                if not prod:
-                    raise ValidationError({"items": f"Product #{pid} not found."})
+                bottle_size_ml = Decimal(str(row.get('bottle_size_ml') or '50')).quantize(Decimal('0.01'))
+                if bottle_size_ml <= 0:
+                    raise ValidationError({"items": "Bottle size must be greater than 0 ml."})
 
                 bid = row.get('batch_id')
                 batch = batches_map.get(int(bid)) if bid else None
+                preset = presets_map.get(int(row['preset_id'])) if row.get('preset_id') else (batch.preset if batch else None)
+                if not preset:
+                    raise ValidationError({"items": "Fragrance preset is required."})
+
+                deduct_ml = (bottle_size_ml * Decimal(qty)).quantize(Decimal('0.001'))
+
                 if not batch:
-                    # Fallback to oldest active batch if omitted
                     batch = (
                         FragmanProductionBatch.objects
                         .select_for_update()
-                        .filter(product_id=pid, status=FragmanProductionBatch.STATUS_ACTIVE, bottles_remaining__gte=qty)
+                        .filter(preset_id=preset.id, status=FragmanProductionBatch.STATUS_ACTIVE, volume_remaining_ml__gte=deduct_ml)
                         .order_by('made_at', 'id')
                         .first()
                     )
                 if not batch:
-                    raise ValidationError({"detail": f"No active batch with {qty} bottle(s) remaining for {prod.name}."})
-                if batch.product_id != prod.id:
-                    raise ValidationError({"detail": f"Batch {batch.batch_number} does not match product {prod.name}."})
-                if batch.bottles_remaining < qty:
-                    raise ValidationError({"detail": f"Batch {batch.batch_number} only has {batch.bottles_remaining} bottle(s) remaining."})
+                    raise ValidationError({"detail": f"No active batch with {deduct_ml:g} ml remaining for {preset.name}."})
+                if batch.preset_id != preset.id:
+                    raise ValidationError({"detail": f"Batch {batch.batch_number} does not belong to {preset.name}."})
+                if Decimal(batch.volume_remaining_ml) < deduct_ml:
+                    raise ValidationError({"detail": f"Batch {batch.batch_number} only has {Decimal(batch.volume_remaining_ml):g} ml remaining (need {deduct_ml:g} ml)."})
 
-                unit_price = Decimal(str(row.get('unit_selling_price', prod.selling_price))).quantize(Decimal('0.01'))
+                # Resolve selling price from preset's bottle_prices if not explicitly overridden
+                price_cfg = preset.bottle_prices.filter(bottle_size_ml=bottle_size_ml, is_active=True).first()
+                default_price = price_cfg.selling_price if price_cfg else Decimal('0.00')
+                unit_price = Decimal(str(row.get('unit_selling_price', default_price))).quantize(Decimal('0.01'))
                 line_total = (unit_price * Decimal(qty)).quantize(Decimal('0.01'))
                 subtotal += line_total
 
-                batch.bottles_remaining -= qty
-                if batch.bottles_remaining == 0:
+                batch.volume_remaining_ml = (Decimal(batch.volume_remaining_ml) - deduct_ml).quantize(Decimal('0.001'))
+                if batch.volume_remaining_ml <= 0:
+                    batch.volume_remaining_ml = Decimal('0.000')
                     batch.status = FragmanProductionBatch.STATUS_DEPLETED
-                batch.save(update_fields=['bottles_remaining', 'status'])
+                batch.save(update_fields=['volume_remaining_ml', 'status'])
 
-                prod.stock_qty = max(0, int(prod.stock_qty) - qty)
-                prod.save(update_fields=['stock_qty', 'updated_at'])
+                # Optional empty bottle packaging deduction if configured
+                if price_cfg and price_cfg.packaging_material_id:
+                    pkg = FragmanRawMaterial.objects.select_for_update().get(id=price_cfg.packaging_material_id)
+                    if Decimal(pkg.stock_qty) >= Decimal(qty):
+                        pkg.stock_qty = (Decimal(pkg.stock_qty) - Decimal(qty)).quantize(Decimal('0.001'))
+                        pkg.save(update_fields=['stock_qty', 'updated_at'])
+                        FragmanRawMaterialMovement.objects.create(
+                            raw_material=pkg,
+                            movement_type='manual_adjustment',
+                            quantity_change=-Decimal(qty),
+                            balance_after=pkg.stock_qty,
+                            unit_cost_snapshot=pkg.cost_per_unit,
+                            total_cost_impact=-(Decimal(qty) * Decimal(pkg.cost_per_unit)).quantize(Decimal('0.01')),
+                            reference=invoice_number,
+                            performed_by_staff_id=staff_id,
+                            performed_by_name=staff_name,
+                            notes=f"POS bottle packaging for {qty} x {preset.name} {bottle_size_ml:g}ml",
+                        )
 
+                unit_cost = (Decimal(batch.cost_per_ml or 0) * bottle_size_ml).quantize(Decimal('0.01'))
                 line_records.append(FragmanSaleOrderItem(
-                    product=prod,
-                    preset=prod.preset or batch.preset,
+                    preset=preset,
                     batch=batch,
-                    item_name=prod.name,
-                    item_uid=prod.uid,
-                    preset_name_snapshot=(prod.preset.name if prod.preset else batch.preset_name_snapshot),
-                    bottle_size_ml_snapshot=prod.bottle_size_ml,
+                    item_name=f"{preset.name} {float(bottle_size_ml):g}ml",
+                    item_uid=preset.uid or preset.code,
+                    preset_name_snapshot=preset.name,
+                    bottle_size_ml_snapshot=bottle_size_ml,
+                    volume_deducted_ml=deduct_ml,
                     batch_number_snapshot=batch.batch_number,
                     batch_made_at_snapshot=batch.made_at,
-                    unit_cost_price=batch.cost_per_bottle or prod.cost_price,
+                    unit_cost_price=unit_cost,
                     unit_selling_price=unit_price,
-                    unit_mrp=prod.mrp or unit_price,
+                    unit_mrp=(price_cfg.mrp if price_cfg and price_cfg.mrp else unit_price),
                     quantity=qty,
                     total_price=line_total,
-                    hsn_code_snapshot=prod.hsn_code or '3303',
-                    hsn_gst_rate_snapshot=prod.gst_rate,
+                    hsn_code_snapshot=preset.hsn_code or '3303',
+                    hsn_gst_rate_snapshot=preset.gst_rate,
                 ))
 
             total_amount = max(Decimal('0.00'), subtotal - discount_amount - vip_discount_amount).quantize(Decimal('0.01'))
@@ -807,14 +855,11 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
 
                 if oi.batch_id:
                     batch = FragmanProductionBatch.objects.select_for_update().get(id=oi.batch_id)
-                    batch.bottles_remaining += qty
-                    if batch.status == FragmanProductionBatch.STATUS_DEPLETED:
+                    restore_ml = (Decimal(oi.bottle_size_ml_snapshot or 0) * Decimal(qty)).quantize(Decimal('0.001'))
+                    batch.volume_remaining_ml = (Decimal(batch.volume_remaining_ml) + restore_ml).quantize(Decimal('0.001'))
+                    if batch.status == FragmanProductionBatch.STATUS_DEPLETED and batch.volume_remaining_ml > 0:
                         batch.status = FragmanProductionBatch.STATUS_ACTIVE
-                    batch.save(update_fields=['bottles_remaining', 'status'])
-                if oi.product_id:
-                    prod = FragmanProduct.objects.select_for_update().get(id=oi.product_id)
-                    prod.stock_qty += qty
-                    prod.save(update_fields=['stock_qty', 'updated_at'])
+                    batch.save(update_fields=['volume_remaining_ml', 'status'])
 
                 line_amt = (Decimal(oi.unit_selling_price) * Decimal(qty)).quantize(Decimal('0.01'))
                 total_refund += line_amt

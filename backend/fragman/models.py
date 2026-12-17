@@ -219,7 +219,10 @@ class FragmanPerfumePreset(models.Model):
     """
     name = models.CharField(max_length=255, unique=True, db_index=True)
     code = models.CharField(max_length=64, unique=True, blank=True, db_index=True)
+    uid = models.CharField(max_length=64, unique=True, blank=True, db_index=True)
     concentration_label = models.CharField(max_length=64, blank=True, default='EDP')
+    hsn_code = models.CharField(max_length=16, blank=True, default='3303')
+    gst_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('18.00'))
     description = models.TextField(blank=True, default='')
     is_active = models.BooleanField(default=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -235,6 +238,10 @@ class FragmanPerfumePreset(models.Model):
             with transaction.atomic():
                 seq = FragmanSequence.get_next_val('seq_FRG_PRESET')
                 self.code = f"FRG-PRE-{seq:04d}"
+        if not self.uid:
+            with transaction.atomic():
+                seq = FragmanSequence.get_next_val('seq_FRG_PUID')
+                self.uid = f"FRG-{seq:05d}"
         super().save(*args, **kwargs)
 
     @property
@@ -273,6 +280,39 @@ class FragmanPresetIngredient(models.Model):
 
     def __str__(self):
         return f"{self.preset.name}: {self.percentage}% {self.raw_material.name}"
+
+
+class FragmanPresetBottlePrice(models.Model):
+    """
+    Bottle-size selling price configuration per Perfume Preset (e.g. 10ml, 20ml, 30ml, 50ml, 100ml).
+    No pre-filled bottle stock is stored; bottle size is chosen at POS billing time.
+    """
+    preset = models.ForeignKey(
+        FragmanPerfumePreset,
+        on_delete=models.CASCADE,
+        related_name='bottle_prices',
+    )
+    bottle_size_ml = models.DecimalField(max_digits=10, decimal_places=2)
+    selling_price = models.DecimalField(max_digits=12, decimal_places=2)
+    mrp = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    packaging_material = models.ForeignKey(
+        FragmanRawMaterial,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='bottle_price_links',
+        help_text="Optional empty bottle deducted 1 pc at POS billing time."
+    )
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        unique_together = [('preset', 'bottle_size_ml')]
+        ordering = ['bottle_size_ml']
+        verbose_name = 'Fragman Preset Bottle Price'
+        verbose_name_plural = 'Fragman Preset Bottle Prices'
+
+    def __str__(self):
+        return f"{self.preset.name} {self.bottle_size_ml:g}ml - ₹{self.selling_price}"
 
 
 class FragmanProduct(models.Model):
@@ -354,17 +394,22 @@ class FragmanProductionBatch(models.Model):
     )
     product = models.ForeignKey(
         FragmanProduct,
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='production_batches',
     )
     preset_name_snapshot = models.CharField(max_length=255)
-    product_name_snapshot = models.CharField(max_length=255)
-    bottle_size_ml_snapshot = models.DecimalField(max_digits=10, decimal_places=2)
-    bottles_produced = models.PositiveIntegerField()
-    bottles_remaining = models.PositiveIntegerField()
-    total_volume_ml = models.DecimalField(max_digits=12, decimal_places=3)
+    product_name_snapshot = models.CharField(max_length=255, blank=True, default='')
+    bottle_size_ml_snapshot = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    bottles_produced = models.PositiveIntegerField(default=0)
+    bottles_remaining = models.PositiveIntegerField(default=0)
+    volume_produced_ml = models.DecimalField(max_digits=12, decimal_places=3, default=Decimal('0.000'))
+    volume_remaining_ml = models.DecimalField(max_digits=12, decimal_places=3, default=Decimal('0.000'))
+    total_volume_ml = models.DecimalField(max_digits=12, decimal_places=3, default=Decimal('0.000'))
     ingredient_breakdown = models.JSONField(default=list, blank=True)
     total_raw_material_cost = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    cost_per_ml = models.DecimalField(max_digits=12, decimal_places=4, default=Decimal('0.0000'))
     cost_per_bottle = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
     made_at = models.DateTimeField(default=timezone.now, db_index=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_ACTIVE, db_index=True)
@@ -573,6 +618,7 @@ class FragmanSaleOrderItem(models.Model):
     item_uid = models.CharField(max_length=64, blank=True, default='')
     preset_name_snapshot = models.CharField(max_length=255, blank=True, default='', db_index=True)
     bottle_size_ml_snapshot = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('50.00'))
+    volume_deducted_ml = models.DecimalField(max_digits=12, decimal_places=3, default=Decimal('0.000'))
     batch_number_snapshot = models.CharField(max_length=64, blank=True, default='')
     batch_made_at_snapshot = models.DateTimeField(null=True, blank=True)
     unit_cost_price = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))

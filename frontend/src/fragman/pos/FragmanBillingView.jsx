@@ -21,9 +21,9 @@ import {
   Layers,
 } from 'lucide-react';
 import {
-  fetchFragmanProducts,
-  fetchFragmanProductBatches,
-  fetchFragmanProductByUid,
+  fetchFragmanPresets,
+  fetchFragmanPresetBatches,
+  fetchFragmanPresetByUid,
   lookupFragmanCustomer,
   checkoutFragmanSale,
   processFragmanReturn,
@@ -38,13 +38,13 @@ import FragmanBatchSelectionModal from './FragmanBatchSelectionModal';
 import FragmanReceiptModal from './FragmanReceiptModal';
 
 export default function FragmanBillingView({ currentUser, storeConfig, refreshTick, onSaleCompleted }) {
-  const [products, setProducts] = useState([]);
+  const [presets, setPresets] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [cart, setCart] = useState([]);
   const [notification, setNotification] = useState(null);
 
-  // Batch selection popup
-  const [batchModalProduct, setBatchModalProduct] = useState(null);
+  // Batch + Bottle Size selection popup
+  const [batchModalPreset, setBatchModalPreset] = useState(null);
   const [batchModalList, setBatchModalList] = useState([]);
   const [loadingBatches, setLoadingBatches] = useState(false);
 
@@ -96,13 +96,13 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
 
   const loadPosState = useCallback(async () => {
     try {
-      const [prods, shiftRes, ords, pays] = await Promise.all([
-        fetchFragmanProducts({ search: searchQuery }),
+      const [prs, shiftRes, ords, pays] = await Promise.all([
+        fetchFragmanPresets(searchQuery),
         fetchFragmanCurrentShift(),
         fetchFragmanSales(),
         fetchFragmanCounterPayouts(),
       ]);
-      setProducts(Array.isArray(prods) ? prods : prods?.results || []);
+      setPresets(Array.isArray(prs) ? prs : prs?.results || []);
       setActiveShift(shiftRes?.active ? shiftRes.shift : null);
       setRecentOrders((Array.isArray(ords) ? ords : ords?.results || []).slice(0, 15));
       setPayouts(Array.isArray(pays) ? pays : pays?.results || []);
@@ -132,13 +132,13 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
     return () => clearTimeout(timer);
   }, [customerPhone]);
 
-  // Open Batch Selection Popup whenever a product is clicked/scanned
-  const openBatchSelector = async (product) => {
-    setBatchModalProduct(product);
+  // Open Batch + Bottle Selection Popup whenever a fragrance is clicked/scanned
+  const openBatchSelector = async (preset) => {
+    setBatchModalPreset(preset);
     setLoadingBatches(true);
     setBatchModalList([]);
     try {
-      const list = await fetchFragmanProductBatches(product.id);
+      const list = await fetchFragmanPresetBatches(preset.id);
       setBatchModalList(Array.isArray(list) ? list : []);
     } catch (err) {
       notify('error', err.message);
@@ -152,29 +152,32 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
     const q = searchQuery.trim();
     if (!q) return;
     try {
-      const prod = await fetchFragmanProductByUid(q);
-      if (prod) {
-        await openBatchSelector(prod);
+      const preset = await fetchFragmanPresetByUid(q);
+      if (preset) {
+        await openBatchSelector(preset);
       }
     } catch {
       // Fall back to regular filtered list
     }
   };
 
-  const handleBatchSelected = (product, batch) => {
-    setBatchModalProduct(null);
+  const reservedMlByBatch = cart.reduce((acc, item) => {
+    acc[item.batch.id] = (acc[item.batch.id] || 0) + item.bottle_size_ml * item.quantity;
+    return acc;
+  }, {});
+
+  const handleAddToCartFromModal = (preset, batch, bottleSizeMl, qty, unitSellingPrice) => {
+    setBatchModalPreset(null);
     setCart((prev) => {
-      const existingIdx = prev.findIndex((c) => c.product.id === product.id && c.batch.id === batch.id);
+      const existingIdx = prev.findIndex(
+        (c) => c.preset.id === preset.id && c.batch.id === batch.id && c.bottle_size_ml === bottleSizeMl
+      );
       if (existingIdx >= 0) {
         const next = [...prev];
-        if (next[existingIdx].quantity < batch.bottles_remaining) {
-          next[existingIdx] = { ...next[existingIdx], quantity: next[existingIdx].quantity + 1 };
-        } else {
-          notify('error', `Only ${batch.bottles_remaining} bottle(s) available in batch ${batch.batch_number}.`);
-        }
+        next[existingIdx] = { ...next[existingIdx], quantity: next[existingIdx].quantity + qty };
         return next;
       }
-      return [...prev, { product, batch, quantity: 1, unit_selling_price: parseFloat(product.selling_price) }];
+      return [...prev, { preset, batch, bottle_size_ml: bottleSizeMl, quantity: qty, unit_selling_price: unitSellingPrice }];
     });
   };
 
@@ -184,9 +187,12 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
       if (!item) return prev;
       const nextQty = item.quantity + delta;
       if (nextQty <= 0) return prev.filter((_, i) => i !== idx);
-      if (nextQty > item.batch.bottles_remaining) {
-        notify('error', `Batch ${item.batch.batch_number} only has ${item.batch.bottles_remaining} bottle(s) left.`);
-        return prev;
+      if (delta > 0) {
+        const usedOther = (reservedMlByBatch[item.batch.id] || 0) - item.bottle_size_ml * item.quantity;
+        if (usedOther + item.bottle_size_ml * nextQty > Number(item.batch.volume_remaining_ml)) {
+          notify('error', `Batch ${item.batch.batch_number} only has ${Number(item.batch.volume_remaining_ml).toFixed(0)} ml total.`);
+          return prev;
+        }
       }
       const next = [...prev];
       next[idx] = { ...item, quantity: nextQty };
@@ -207,8 +213,9 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
     try {
       const payload = {
         items: cart.map((c) => ({
-          product_id: c.product.id,
+          preset_id: c.preset.id,
           batch_id: c.batch.id,
+          bottle_size_ml: c.bottle_size_ml,
           quantity: c.quantity,
           unit_selling_price: c.unit_selling_price.toFixed(2),
         })),
@@ -392,42 +399,45 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
             />
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: '12px' }}>
-            {products.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => openBatchSelector(p)}
-                disabled={p.stock_qty <= 0}
-                style={{
-                  textAlign: 'left',
-                  padding: '14px',
-                  borderRadius: 'var(--radius-lg)',
-                  border: '1px solid var(--border-subtle)',
-                  background: 'var(--bg-surface)',
-                  cursor: p.stock_qty > 0 ? 'pointer' : 'not-allowed',
-                  opacity: p.stock_qty > 0 ? 1 : 0.5,
-                  color: 'var(--text-primary)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '6px',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '0.7rem', fontFamily: 'monospace', color: 'var(--text-muted)' }}>{p.uid}</span>
-                  <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: p.stock_qty > 0 ? 'rgba(16,185,129,0.16)' : 'rgba(239,68,68,0.16)', color: p.stock_qty > 0 ? '#34D399' : '#F87171' }}>
-                    {p.stock_qty} btl
-                  </span>
-                </div>
-                <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>{p.name}</div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', paddingTop: '6px' }}>
-                  <span style={{ fontWeight: 800, color: '#FB7185', fontSize: '1rem' }}>₹{Number(p.selling_price).toFixed(2)}</span>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                    <Layers size={12} /> {p.active_batches_count || 0} batch
-                  </span>
-                </div>
-              </button>
-            ))}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(195px, 1fr))', gap: '12px' }}>
+            {presets.map((p) => {
+              const availMl = Number(p.total_available_ml || 0);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => openBatchSelector(p)}
+                  disabled={availMl <= 0}
+                  style={{
+                    textAlign: 'left',
+                    padding: '14px',
+                    borderRadius: 'var(--radius-lg)',
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--bg-surface)',
+                    cursor: availMl > 0 ? 'pointer' : 'not-allowed',
+                    opacity: availMl > 0 ? 1 : 0.5,
+                    color: 'var(--text-primary)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '0.7rem', fontFamily: 'monospace', color: 'var(--text-muted)' }}>{p.uid || p.code}</span>
+                    <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: availMl > 0 ? 'rgba(56,189,248,0.16)' : 'rgba(239,68,68,0.16)', color: availMl > 0 ? '#38BDF8' : '#F87171' }}>
+                      {availMl.toFixed(0)} ml
+                    </span>
+                  </div>
+                  <div style={{ fontWeight: 800, fontSize: '1rem' }}>{p.name}</div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', paddingTop: '6px' }}>
+                    <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#FB7185' }}>{p.concentration_label}</span>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                      <Layers size={12} /> {p.active_batches_count || 0} batch
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -452,11 +462,11 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '260px', overflowY: 'auto' }}>
               {cart.map((c, idx) => (
-                <div key={`${c.product.id}-${c.batch.id}`} style={{ padding: '10px', borderRadius: 'var(--radius-lg)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+                <div key={`${c.preset.id}-${c.batch.id}-${c.bottle_size_ml}`} style={{ padding: '10px', borderRadius: 'var(--radius-lg)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>{c.product.name}</div>
+                    <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>{c.preset.name} {c.bottle_size_ml}ml</div>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontFamily: 'monospace' }}>
-                      {c.batch.batch_number} • {new Date(c.batch.made_at).toLocaleDateString('en-IN')}
+                      {c.batch.batch_number} • {c.bottle_size_ml * c.quantity} ml total
                     </div>
                     <div style={{ fontSize: '0.78rem', fontWeight: 700 }}>₹{c.unit_selling_price.toFixed(2)} × {c.quantity} = ₹{(c.unit_selling_price * c.quantity).toFixed(2)}</div>
                   </div>
@@ -607,14 +617,15 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
         </div>
       </div>
 
-      {/* Batch Selection Modal */}
-      {batchModalProduct && (
+      {/* Batch + Bottle Size Selection Modal */}
+      {batchModalPreset && (
         <FragmanBatchSelectionModal
-          product={batchModalProduct}
+          preset={batchModalPreset}
           batches={batchModalList}
           loading={loadingBatches}
-          onSelectBatch={handleBatchSelected}
-          onClose={() => setBatchModalProduct(null)}
+          reservedMlByBatch={reservedMlByBatch}
+          onAddToCart={handleAddToCartFromModal}
+          onClose={() => setBatchModalPreset(null)}
         />
       )}
 

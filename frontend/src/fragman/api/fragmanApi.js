@@ -100,6 +100,9 @@ export const createFragmanPreset = (data) => jsonRequest('/presets/', 'POST', da
 export const updateFragmanPreset = (id, data) => jsonRequest(`/presets/${id}/`, 'PATCH', data);
 export const deleteFragmanPreset = (id) => apiRequest(`/presets/${id}/`, { method: 'DELETE' });
 export const produceFragmanBatch = (presetId, data) => jsonRequest(`/presets/${presetId}/produce/`, 'POST', data);
+export const fetchFragmanPresetBatches = (presetId) => apiRequest(`/presets/${presetId}/batches/`);
+export const fetchFragmanPresetByUid = (uid) =>
+  apiRequest(`/presets/by-uid/?uid=${encodeURIComponent(uid)}`);
 
 export const fetchFragmanBatches = (params = {}) => {
   const qs = new URLSearchParams(params).toString();

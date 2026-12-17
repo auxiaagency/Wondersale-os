@@ -240,11 +240,11 @@ export default function FragmanOverviewView({ storeConfig, refreshTick, onNaviga
             <thead>
               <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-muted)', fontSize: '0.78rem' }}>
                 <th style={{ padding: '10px' }}>Batch ID</th>
-                <th style={{ padding: '10px' }}>Perfume &amp; Bottle Size</th>
+                <th style={{ padding: '10px' }}>Perfume</th>
                 <th style={{ padding: '10px' }}>Date Made</th>
                 <th style={{ padding: '10px' }}>Finished Oil Qty (ml)</th>
                 <th style={{ padding: '10px' }}>Location (Store / Storage)</th>
-                <th style={{ padding: '10px' }}>Cost / Unit</th>
+                <th style={{ padding: '10px' }}>Cost / ml</th>
                 <th style={{ padding: '10px' }}>Status</th>
                 <th style={{ padding: '10px', textAlign: 'right' }}>Actions</th>
               </tr>
@@ -258,18 +258,13 @@ export default function FragmanOverviewView({ storeConfig, refreshTick, onNaviga
                 </tr>
               ) : (
                 batches.map((b) => {
-                  const remMl = Number(b.bottles_remaining || 0) * Number(b.bottle_size_ml_snapshot || 0);
-                  const prodMl = Number(b.total_volume_ml || 0);
+                  const remMl = Number(b.volume_remaining_ml || 0);
+                  const prodMl = Number(b.volume_produced_ml || b.total_volume_ml || 0);
                   const isStorage = b.location === 'storage';
                   return (
                     <tr key={b.id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
                       <td style={{ padding: '10px', fontWeight: 700, fontFamily: 'monospace' }}>{b.batch_number}</td>
-                      <td style={{ padding: '10px' }}>
-                        <div style={{ fontWeight: 700 }}>{b.product_name_snapshot}</div>
-                        <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                          Preset: {b.preset_name_snapshot} • {Number(b.bottle_size_ml_snapshot)}ml pack
-                        </div>
-                      </td>
+                      <td style={{ padding: '10px', fontWeight: 700 }}>{b.preset_name_snapshot}</td>
                       <td style={{ padding: '10px', fontSize: '0.82rem' }}>
                         {new Date(b.made_at).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
                       </td>
@@ -301,7 +296,7 @@ export default function FragmanOverviewView({ storeConfig, refreshTick, onNaviga
                           <span>{isStorage ? 'In Storage' : 'In Store'}</span>
                         </button>
                       </td>
-                      <td style={{ padding: '10px', fontWeight: 600 }}>₹{Number(b.cost_per_bottle).toFixed(2)}</td>
+                      <td style={{ padding: '10px', fontWeight: 600 }}>₹{Number(b.cost_per_ml || 0).toFixed(2)}/ml</td>
                       <td style={{ padding: '10px' }}>
                         <span
                           style={{
@@ -317,7 +312,7 @@ export default function FragmanOverviewView({ storeConfig, refreshTick, onNaviga
                         </span>
                       </td>
                       <td style={{ padding: '10px', textAlign: 'right' }}>
-                        {b.status === 'active' && b.bottles_remaining === b.bottles_produced && (
+                        {b.status === 'active' && remMl === prodMl && prodMl > 0 && (
                           <button
                             type="button"
                             onClick={() => handleReverseBatch(b)}
