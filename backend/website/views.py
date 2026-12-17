@@ -21,7 +21,14 @@ from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.exceptions import ValidationError as DRFValidationError
 
+from delivery.permissions import CanManageDelivery
+from delivery.services import (
+    deduct_order_stock,
+    initialize_shipment_for_order,
+    reject_or_cancel_shipment,
+)
 from inventory.models import Item, Category, Customer as POSCustomer
 from inventory.whatsapp_service import load_whatsapp_env_settings, send_whatsapp_otp
 from .models import (
@@ -38,6 +45,7 @@ from .serializers import (
     PublicItemSerializer,
     PublicCategorySerializer,
     CustomerSerializer,
+    PublicOrderTrackingSerializer,
     WebsiteOrderSerializer,
 )
 from .meilisearch_service import get_meili_client, INDEX_NAME
@@ -1122,19 +1130,33 @@ class OrderCreateView(APIView):
             order_items_to_create = []
 
             for entry in items_data:
-                item_id = entry.get('item_id') or entry.get('id')
+                if not isinstance(entry, dict):
+                    continue
+                item_id = entry.get('item_id') or entry.get('id') or entry.get('variantId')
+                slug = entry.get('slug')
                 qty = int(entry.get('quantity', 1))
                 if qty <= 0:
                     continue
 
-                item = Item.objects.filter(id=item_id, is_listed_on_website=True).first()
-                if not item:
-                    item = Item.objects.filter(uid=item_id, is_listed_on_website=True).first()
+                item = None
+                if item_id is not None:
+                    if str(item_id).isdigit():
+                        item = Item.objects.select_for_update().filter(id=int(item_id), is_listed_on_website=True).first()
+                    if not item:
+                        item = Item.objects.select_for_update().filter(uid=str(item_id), is_listed_on_website=True).first()
+                if not item and slug:
+                    item = Item.objects.select_for_update().filter(uid=str(slug), is_listed_on_website=True).first()
 
                 if not item:
                     return Response(
-                        {'detail': f'Item ID/UID "{item_id}" is not available on website.'},
+                        {'detail': f'Item ID/UID "{item_id or slug}" is not available on website.'},
                         status=status.HTTP_400_BAD_REQUEST
+                    )
+
+                if (item.quantity or 0) < qty:
+                    return Response(
+                        {'detail': f'Insufficient stock for "{item.name}". Available: {item.quantity or 0}, requested: {qty}.'},
+                        status=status.HTTP_409_CONFLICT
                     )
 
                 price = item.selling_price
@@ -1163,6 +1185,7 @@ class OrderCreateView(APIView):
             shipping_fee_dec = Decimal(str(shipping_quote['shipping_fee'])).quantize(Decimal('0.01'))
             grand_total = total_amount + shipping_fee_dec if total_weight_grams > Decimal('0.00') else total_amount
 
+            is_paid_method = payment_method in ('ONLINE', 'UPI', 'CARD', 'RAZORPAY', 'RAZORPAY_UPI', 'PREPAID')
             order = WebsiteOrder.objects.create(
                 order_number=order_number,
                 tracking_id=tracking_id,
@@ -1175,7 +1198,8 @@ class OrderCreateView(APIView):
                 shipping_bracket_label=shipping_quote['bracket_label'],
                 delivery_address=delivery_address,
                 payment_method=payment_method,
-                payment_status='PAID' if payment_method == 'ONLINE' else 'PENDING',
+                payment_status='PAID' if is_paid_method else 'PENDING',
+                payment_id=str(request.data.get('payment_id', '') or '')[:100],
                 notes=notes,
             )
 
@@ -1190,9 +1214,22 @@ class OrderCreateView(APIView):
                     total_price=oi['total_price'],
                 )
 
-        serializer = WebsiteOrderSerializer(order)
+            # Reserve inventory immediately so walk-in POS sales cannot oversell pending orders
+            try:
+                deduct_order_stock(order, staff_member=None)
+            except DRFValidationError as stock_err:
+                return Response(
+                    {'detail': str(stock_err.detail[0] if isinstance(stock_err.detail, list) else stock_err.detail)},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            # Initialize shipment in AWAITING_APPROVAL — NEVER auto-books NimbusPost!
+            initialize_shipment_for_order(order)
+
+        order.refresh_from_db()
+        serializer = PublicOrderTrackingSerializer(order)
         return Response({
-            'message': 'Order placed successfully!',
+            'message': 'Order received and is currently processing.',
             'order': serializer.data,
             'tracking_id': tracking_id,
         }, status=status.HTTP_201_CREATED)
@@ -1274,6 +1311,7 @@ class ShippingQuoteAndSuggestionsView(APIView):
 class OrderTrackingView(APIView):
     """
     Public lookup by tracking_id or order_number.
+    Masks internal pending-approval states as 'PROCESSING' until employee approval & booking succeed.
     """
     authentication_classes = []
     permission_classes = []
@@ -1282,7 +1320,10 @@ class OrderTrackingView(APIView):
         order = WebsiteOrder.objects.filter(
             Q(tracking_id__iexact=tracking_id) |
             Q(order_number__iexact=tracking_id)
-        ).prefetch_related('items').first()
+        ).select_related('customer', 'delivery_shipment').prefetch_related(
+            'items',
+            'delivery_shipment__tracking_events',
+        ).first()
 
         if not order:
             return Response(
@@ -1290,7 +1331,7 @@ class OrderTrackingView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = WebsiteOrderSerializer(order)
+        serializer = PublicOrderTrackingSerializer(order)
         return Response(serializer.data)
 
 
@@ -1301,12 +1342,17 @@ class OrderTrackingView(APIView):
 class WebsiteAdminOrdersView(APIView):
     """
     Internal OS view to list and filter online website orders.
+    Requires authenticated staff with Website/Delivery module access.
     """
-    authentication_classes = []
-    permission_classes = []
+    permission_classes = [CanManageDelivery]
 
     def get(self, request):
-        queryset = WebsiteOrder.objects.all().prefetch_related('items', 'customer').order_by('-created_at')
+        queryset = WebsiteOrder.objects.all().select_related(
+            'customer',
+            'store',
+            'delivery_shipment',
+            'delivery_shipment__warehouse',
+        ).prefetch_related('items', 'customer').order_by('-created_at')
 
         status_filter = request.query_params.get('status')
         if status_filter:
@@ -1318,7 +1364,9 @@ class WebsiteAdminOrdersView(APIView):
                 Q(order_number__icontains=search) |
                 Q(tracking_id__icontains=search) |
                 Q(customer__mobile__icontains=search) |
-                Q(customer__name__icontains=search)
+                Q(customer__name__icontains=search) |
+                Q(delivery_shipment__awb_number__icontains=search) |
+                Q(delivery_shipment__receipt_number__icontains=search)
             )
 
         paginator = StandardWebsitePagination()
@@ -1329,20 +1377,41 @@ class WebsiteAdminOrdersView(APIView):
 
 class WebsiteAdminOrderDetailView(APIView):
     """
-    Internal OS view to update order status or details.
+    Internal OS view to update order payment status or cancel an order.
+    Approval & shipment booking must go through /api/delivery/shipments/<id>/approve/.
     """
-    authentication_classes = []
-    permission_classes = []
+    permission_classes = [CanManageDelivery]
 
     def patch(self, request, order_id):
-        order = get_object_or_404(WebsiteOrder, id=order_id)
+        order = get_object_or_404(WebsiteOrder.objects.select_related('delivery_shipment'), id=order_id)
         new_status = request.data.get('status')
         if new_status:
-            order.status = new_status.upper()
+            normalized = str(new_status).strip().upper()
+            shipment = getattr(order, 'delivery_shipment', None)
+            if normalized in ('CONFIRMED', 'SHIPPED', 'DELIVERED') and (not shipment or not shipment.is_booked_with_courier):
+                return Response(
+                    {
+                        'detail': 'Direct status bypass is disabled. Please approve and book the delivery shipment first.',
+                        'requires_delivery_approval': True,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if normalized == 'CANCELLED' and shipment is not None:
+                try:
+                    reject_or_cancel_shipment(
+                        shipment_id=shipment.id,
+                        staff_member=request.staff_member,
+                        reason=str(request.data.get('reason', '') or 'Cancelled from Order Management'),
+                    )
+                    order.refresh_from_db()
+                except Exception as exc:
+                    return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+            else:
+                order.status = normalized
 
         payment_status = request.data.get('payment_status')
         if payment_status:
-            order.payment_status = payment_status.upper()
+            order.payment_status = str(payment_status).strip().upper()
 
         order.save()
         serializer = WebsiteOrderSerializer(order)
@@ -1351,21 +1420,19 @@ class WebsiteAdminOrderDetailView(APIView):
 
 class WebsiteAdminStatsView(APIView):
     """
-    Summary stats for OS Website Management App:
-    - total_listed_items
-    - total_orders
-    - pending_orders
-    - shipped_orders
-    - delivered_orders
-    - total_revenue
+    Summary stats for OS Website Management App.
     """
-    authentication_classes = []
-    permission_classes = []
+    permission_classes = [CanManageDelivery]
 
     def get(self, request):
+        from delivery.models import DeliveryShipment
+
         listed_count = Item.objects.filter(is_listed_on_website=True).count()
         total_orders = WebsiteOrder.objects.count()
         pending_orders = WebsiteOrder.objects.filter(status='PENDING').count()
+        pending_approval_orders = DeliveryShipment.objects.filter(
+            approval_status=DeliveryShipment.APPROVAL_PENDING
+        ).count()
         confirmed_orders = WebsiteOrder.objects.filter(status='CONFIRMED').count()
         shipped_orders = WebsiteOrder.objects.filter(status='SHIPPED').count()
         delivered_orders = WebsiteOrder.objects.filter(status='DELIVERED').count()
@@ -1377,6 +1444,7 @@ class WebsiteAdminStatsView(APIView):
             'total_listed_items': listed_count,
             'total_orders': total_orders,
             'pending_orders': pending_orders,
+            'pending_approval_orders': pending_approval_orders,
             'confirmed_orders': confirmed_orders,
             'shipped_orders': shipped_orders,
             'delivered_orders': delivered_orders,

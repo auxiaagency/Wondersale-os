@@ -875,6 +875,8 @@ class StockMovement(models.Model):
     REASON_SALE = 'sale'
     REASON_EXPIRED = 'expired'
     REASON_BROKEN = 'broken'
+    REASON_ONLINE_SALE = 'online_sale'
+    REASON_ONLINE_RETURN = 'online_return'
 
     REASON_CHOICES = [
         (REASON_INITIAL_IMPORT, 'Initial Import'),
@@ -886,6 +888,8 @@ class StockMovement(models.Model):
         (REASON_SALE, 'POS Customer Sale'),
         (REASON_EXPIRED, 'Expired Stock Write-Off'),
         (REASON_BROKEN, 'Broken / Damaged Write-Off'),
+        (REASON_ONLINE_SALE, 'Online Website Order Dispatch'),
+        (REASON_ONLINE_RETURN, 'Online Order Cancel / RTO Restore'),
     ]
 
     item = models.ForeignKey(

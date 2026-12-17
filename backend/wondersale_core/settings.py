@@ -65,6 +65,8 @@ INSTALLED_APPS = [
     'stakeholders.apps.StakeholdersConfig',
     'accounting.apps.AccountingConfig',
     'website.apps.WebsiteConfig',
+    'delivery.apps.DeliveryConfig',
+    'fragman.apps.FragmanConfig',
 ]
 
 MIDDLEWARE = [
@@ -136,6 +138,19 @@ else:
             },
         }
     }
+
+if os.environ.get('FRAGMAN_POSTGRES_DB'):
+    DATABASES['fragman'] = {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.environ.get('FRAGMAN_POSTGRES_DB'),
+        'USER': os.environ.get('FRAGMAN_POSTGRES_USER', os.environ.get('POSTGRES_USER', 'postgres')),
+        'PASSWORD': os.environ.get('FRAGMAN_POSTGRES_PASSWORD', os.environ.get('POSTGRES_PASSWORD', 'postgres')),
+        'HOST': os.environ.get('FRAGMAN_POSTGRES_HOST', os.environ.get('POSTGRES_HOST', 'localhost')),
+        'PORT': os.environ.get('FRAGMAN_POSTGRES_PORT', os.environ.get('POSTGRES_PORT', '5432')),
+        'CONN_MAX_AGE': 600,
+        'CONN_HEALTH_CHECKS': True,
+    }
+    DATABASE_ROUTERS = ['fragman.db_router.FragmanDatabaseRouter']
 
 # Password Hashing with Argon2 first
 PASSWORD_HASHERS = [

@@ -62,12 +62,16 @@ import {
   Link as LinkIcon,
   Upload,
   LayoutGrid as Grid,
+  Printer,
+  AlertTriangle,
+  ShieldCheck,
+  RotateCw,
 } from 'lucide-react';
 import ImageCropModal from './ImageCropModal';
+import DeliveryReceiptModal from './DeliveryReceiptModal';
 import {
   fetchWebsiteStats,
   fetchWebsiteOrders,
-  updateWebsiteOrderStatus,
   toggleItemWebsiteListing,
   fetchItems,
   fetchCategories,
@@ -86,6 +90,13 @@ import {
   updateShopByCategoryCard,
   deleteShopByCategoryCard,
   uploadShopByCategoryImage,
+  fetchDeliveryStats,
+  checkDeliveryRates,
+  approveAndBookDelivery,
+  retryDeliveryBooking,
+  rejectOrCancelDelivery,
+  generateDeliveryManifest,
+  syncDeliveryTracking,
 } from '../api';
 
 
@@ -164,13 +175,29 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
   const [catalogFilter, setCatalogFilter] = useState('all'); // 'all' | 'listed' | 'unlisted'
   const [togglingItemId, setTogglingItemId] = useState(null);
 
-  // Orders Tab State
+  // Orders & Delivery Dispatch State
   const [orders, setOrders] = useState([]);
   const [loadingOrders, setLoadingOrders] = useState(false);
   const [orderStatusFilter, setOrderStatusFilter] = useState('');
   const [orderSearchQuery, setOrderSearchQuery] = useState('');
-  const [updatingOrderId, setUpdatingOrderId] = useState(null);
   const [selectedOrder, setSelectedOrder] = useState(null);
+  const [deliveryStats, setDeliveryStats] = useState({ provider_mode: 'mock', nimbuspost_configured: false, pending_approval: 0 });
+  const [parcelForm, setParcelForm] = useState({
+    weight: '',
+    length: '',
+    breadth: '',
+    height: '',
+    courier_id: '',
+    courier_name: '',
+    service_type: 'Surface',
+  });
+  const [courierRates, setCourierRates] = useState([]);
+  const [checkingRates, setCheckingRates] = useState(false);
+  const [bookingOrder, setBookingOrder] = useState(false);
+  const [receiptModalState, setReceiptModalState] = useState(null);
+  const [deliveryNotice, setDeliveryNotice] = useState(null);
+  const [showCancelInput, setShowCancelInput] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
 
   // Categories Icon Management State
   const [categories, setCategories] = useState([]);
@@ -401,8 +428,12 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
   const loadStats = useCallback(async () => {
     try {
       setLoadingStats(true);
-      const data = await fetchWebsiteStats();
+      const [data, dStats] = await Promise.all([
+        fetchWebsiteStats(),
+        fetchDeliveryStats().catch(() => null),
+      ]);
       setStats(data);
+      if (dStats) setDeliveryStats(dStats);
     } catch (err) {
       console.error('Failed to load website stats:', err);
     } finally {
@@ -435,15 +466,37 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
       });
       const orderList = Array.isArray(res) ? res : res.results || [];
       setOrders(orderList);
-      if (orderList.length > 0 && !selectedOrder) {
-        setSelectedOrder(orderList[0]);
-      }
+      setSelectedOrder((prevSelected) => {
+        if (orderList.length === 0) return null;
+        if (!prevSelected) return orderList[0];
+        return orderList.find((o) => o.id === prevSelected.id) || orderList[0];
+      });
     } catch (err) {
       console.error('Failed to load orders:', err);
     } finally {
       setLoadingOrders(false);
     }
-  }, [orderStatusFilter, orderSearchQuery, selectedOrder]);
+  }, [orderStatusFilter, orderSearchQuery]);
+
+  useEffect(() => {
+    const ds = selectedOrder?.delivery_shipment;
+    setCourierRates([]);
+    setShowCancelInput(false);
+    setCancelReason('');
+    if (ds) {
+      setParcelForm({
+        weight: String(ds.package_weight_grams || selectedOrder.total_weight_grams || 500),
+        length: String(ds.package_length_cm || 20),
+        breadth: String(ds.package_breadth_cm || 15),
+        height: String(ds.package_height_cm || 10),
+        courier_id: ds.courier_id || '',
+        courier_name: ds.courier_name || '',
+        service_type: ds.service_type || 'Surface',
+      });
+    } else {
+      setParcelForm({ weight: '500', length: '20', breadth: '15', height: '10', courier_id: '', courier_name: '', service_type: 'Surface' });
+    }
+  }, [selectedOrder?.id]);
 
   // Deals of the Day State
   const [deals, setDeals] = useState([]);
@@ -708,22 +761,137 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
     }
   };
 
-  const handleStatusChange = async (orderId, newStatus) => {
-    setUpdatingOrderId(orderId);
-    try {
-      const updated = await updateWebsiteOrderStatus(orderId, { status: newStatus });
-      setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, status: updated.status } : o))
-      );
-      if (selectedOrder && selectedOrder.id === orderId) {
-        setSelectedOrder((prev) => ({ ...prev, status: updated.status }));
+  const syncUpdatedShipmentIntoOrders = (updatedShipment) => {
+    if (!updatedShipment) return;
+    setOrders((prev) =>
+      prev.map((o) => {
+        if (o.id !== updatedShipment.website_order && o.order_number !== updatedShipment.order_number) {
+          return o;
+        }
+        return {
+          ...o,
+          status: updatedShipment.order_status || o.status,
+          delivery_shipment: updatedShipment,
+          customer_tracking: updatedShipment.customer_visible_state || o.customer_tracking,
+        };
+      })
+    );
+    setSelectedOrder((prev) => {
+      if (!prev) return prev;
+      if (prev.id !== updatedShipment.website_order && prev.order_number !== updatedShipment.order_number) {
+        return prev;
       }
+      return {
+        ...prev,
+        status: updatedShipment.order_status || prev.status,
+        delivery_shipment: updatedShipment,
+        customer_tracking: updatedShipment.customer_visible_state || prev.customer_tracking,
+      };
+    });
+  };
+
+  const handleCheckRates = async (shipmentId) => {
+    setCheckingRates(true);
+    setDeliveryNotice(null);
+    try {
+      const res = await checkDeliveryRates(shipmentId, {
+        package_weight_grams: Number(parcelForm.weight) || 500,
+        package_length_cm: Number(parcelForm.length) || 20,
+        package_breadth_cm: Number(parcelForm.breadth) || 15,
+        package_height_cm: Number(parcelForm.height) || 10,
+      });
+      setCourierRates(res.couriers || []);
+      if (res.couriers && res.couriers.length > 0 && !parcelForm.courier_id) {
+        const first = res.couriers[0];
+        setParcelForm((prev) => ({
+          ...prev,
+          courier_id: first.courier_id,
+          courier_name: first.courier_name,
+          service_type: first.service_type || 'Surface',
+        }));
+      }
+    } catch (err) {
+      setDeliveryNotice({ type: 'error', text: err.message || 'Could not fetch courier rates.' });
+    } finally {
+      setCheckingRates(false);
+    }
+  };
+
+  const handleApproveAndBook = async (shipmentId, isRetry = false) => {
+    setBookingOrder(true);
+    setDeliveryNotice(null);
+    try {
+      const payload = {
+        package_weight_grams: Number(parcelForm.weight) || 500,
+        package_length_cm: Number(parcelForm.length) || 20,
+        package_breadth_cm: Number(parcelForm.breadth) || 15,
+        package_height_cm: Number(parcelForm.height) || 10,
+        courier_id: parcelForm.courier_id || undefined,
+        courier_name: parcelForm.courier_name || undefined,
+        service_type: parcelForm.service_type || 'Surface',
+      };
+      const res = isRetry
+        ? await retryDeliveryBooking(shipmentId, payload)
+        : await approveAndBookDelivery(shipmentId, payload);
+      if (res.shipment) {
+        syncUpdatedShipmentIntoOrders(res.shipment);
+      }
+      setDeliveryNotice({ type: 'success', text: res.message || 'Delivery approved and booked!' });
       loadStats();
     } catch (err) {
-      console.error('Failed to update order status:', err);
-      alert('Failed to update status: ' + (err.message || 'Server error'));
+      if (err.shipment) {
+        syncUpdatedShipmentIntoOrders(err.shipment);
+      }
+      setDeliveryNotice({ type: 'error', text: err.message || 'Failed to book delivery.' });
     } finally {
-      setUpdatingOrderId(null);
+      setBookingOrder(false);
+    }
+  };
+
+  const handleRejectOrCancel = async (shipmentId) => {
+    setBookingOrder(true);
+    setDeliveryNotice(null);
+    try {
+      const res = await rejectOrCancelDelivery(shipmentId, cancelReason);
+      if (res.shipment) {
+        syncUpdatedShipmentIntoOrders(res.shipment);
+      }
+      setShowCancelInput(false);
+      setCancelReason('');
+      setDeliveryNotice({ type: 'success', text: res.message || 'Order cancelled.' });
+      loadStats();
+    } catch (err) {
+      setDeliveryNotice({ type: 'error', text: err.message || 'Failed to cancel order.' });
+    } finally {
+      setBookingOrder(false);
+    }
+  };
+
+  const handleGenerateManifest = async (shipmentId) => {
+    setBookingOrder(true);
+    setDeliveryNotice(null);
+    try {
+      const res = await generateDeliveryManifest(shipmentId);
+      if (res.shipment) syncUpdatedShipmentIntoOrders(res.shipment);
+      setDeliveryNotice({ type: 'success', text: res.message || 'Manifest generated.' });
+    } catch (err) {
+      setDeliveryNotice({ type: 'error', text: err.message || 'Failed to generate manifest.' });
+    } finally {
+      setBookingOrder(false);
+    }
+  };
+
+  const handleSyncTracking = async (shipmentId) => {
+    setBookingOrder(true);
+    setDeliveryNotice(null);
+    try {
+      const res = await syncDeliveryTracking(shipmentId);
+      if (res.shipment) syncUpdatedShipmentIntoOrders(res.shipment);
+      setDeliveryNotice({ type: 'success', text: res.message || 'Tracking refreshed.' });
+    } catch (err) {
+      setDeliveryNotice({ type: 'error', text: err.message || 'Failed to refresh tracking.' });
+    } finally {
+      setBookingOrder(false);
     }
   };
 
@@ -1452,6 +1620,9 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
               ) : (
                 orders.map((order) => {
                   const isSelected = selectedOrder?.id === order.id;
+                  const ds = order.delivery_shipment;
+                  const isPendingApproval = !ds || ds.approval_status === 'PENDING_APPROVAL';
+                  const isBookingFailed = ds?.delivery_status === 'BOOKING_FAILED';
                   return (
                     <div
                       key={order.id}
@@ -1466,13 +1637,58 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
                         transition: 'all 0.15s ease',
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <span style={{ fontWeight: 800, fontFamily: 'var(--font-mono)' }}>#{order.order_number}</span>
                             {getStatusBadge(order.status)}
+                            {order.status !== 'CANCELLED' && isPendingApproval && (
+                              <span
+                                style={{
+                                  fontSize: '0.68rem',
+                                  fontWeight: 700,
+                                  padding: '2px 7px',
+                                  borderRadius: '10px',
+                                  background: 'rgba(245, 158, 11, 0.16)',
+                                  color: '#F59E0B',
+                                  border: '1px solid rgba(245, 158, 11, 0.35)',
+                                }}
+                              >
+                                Needs Approval
+                              </span>
+                            )}
+                            {isBookingFailed && (
+                              <span
+                                style={{
+                                  fontSize: '0.68rem',
+                                  fontWeight: 700,
+                                  padding: '2px 7px',
+                                  borderRadius: '10px',
+                                  background: 'rgba(239, 68, 68, 0.16)',
+                                  color: '#EF4444',
+                                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                                }}
+                              >
+                                Booking Failed
+                              </span>
+                            )}
+                            {ds?.awb_number && (
+                              <span
+                                style={{
+                                  fontSize: '0.68rem',
+                                  fontWeight: 700,
+                                  fontFamily: 'var(--font-mono)',
+                                  padding: '2px 7px',
+                                  borderRadius: '10px',
+                                  background: 'rgba(16, 185, 129, 0.14)',
+                                  color: '#10B981',
+                                }}
+                              >
+                                AWB: {ds.awb_number}
+                              </span>
+                            )}
                           </div>
-                          <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                               <User size={12} />
                               {order.customer_name || 'Customer'}
@@ -1482,9 +1698,11 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
                               <Phone size={12} />
                               {order.customer_mobile}
                             </span>
+                            <span>•</span>
+                            <span>{order.payment_method}</span>
                           </div>
                         </div>
-                        <div style={{ textAlign: 'right' }}>
+                        <div style={{ textAlign: 'right', flexShrink: 0 }}>
                           <div style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--text-primary)' }}>
                             ₹{Number(order.total_amount).toFixed(2)}
                           </div>
@@ -1501,118 +1719,452 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
 
             {/* Selected Order Detail Panel */}
             <div>
-              {selectedOrder ? (
-                <div
-                  className="glass-panel"
-                  style={{
-                    padding: '22px',
-                    borderRadius: 'var(--radius-lg)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '16px',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '12px' }}>
-                    <div>
-                      <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                        Order Details
-                      </div>
-                      <div style={{ fontSize: '1.25rem', fontWeight: 800, fontFamily: 'var(--font-mono)' }}>
-                        #{selectedOrder.order_number}
-                      </div>
-                    </div>
-                    {getStatusBadge(selectedOrder.status)}
-                  </div>
+              {selectedOrder ? (() => {
+                const ds = selectedOrder.delivery_shipment;
+                const addr = selectedOrder.delivery_address || {};
+                const addrLine = addr.line1 || addr.address_line || addr.address_line1 || addr.street || (addr.houseFlatNo ? `${addr.houseFlatNo}, ${addr.streetArea || ''}` : 'Address on file');
+                const isCancelled = selectedOrder.status === 'CANCELLED' || ds?.delivery_status === 'CANCELLED';
+                const isPendingApproval = !isCancelled && (!ds || ds.approval_status === 'PENDING_APPROVAL');
+                const isBookingFailed = !isCancelled && ds?.delivery_status === 'BOOKING_FAILED';
+                const isApprovedBooked = !isCancelled && ds?.approval_status === 'APPROVED' && ds?.can_print_receipt;
 
-                  {/* Customer Block */}
-                  <div style={{ padding: '12px 14px', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface-solid)' }}>
-                    <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '6px' }}>
-                      Customer Info
-                    </div>
-                    <div style={{ fontWeight: 700 }}>{selectedOrder.customer_name || 'Customer'}</div>
-                    <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>{selectedOrder.customer_mobile}</div>
-                  </div>
-
-                  {/* Shipping Address */}
-                  {selectedOrder.delivery_address && (
-                    <div style={{ padding: '12px 14px', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface-solid)' }}>
-                      <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '6px' }}>
-                        Delivery Address
-                      </div>
-                      <div style={{ fontSize: '0.84rem' }}>
-                        {selectedOrder.delivery_address.address_line || selectedOrder.delivery_address.address_line1 || selectedOrder.delivery_address.street || 'Address on file'}
-                      </div>
-                      <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                        {[selectedOrder.delivery_address.city, selectedOrder.delivery_address.pincode].filter(Boolean).join(' - ')}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Purchased Items */}
-                  <div>
-                    <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '8px' }}>
-                      Items Ordered ({(selectedOrder.items || []).length})
-                    </div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '180px', overflowY: 'auto' }}>
-                      {(selectedOrder.items || []).map((oi) => (
-                        <div
-                          key={oi.id}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            padding: '8px 12px',
-                            borderRadius: 'var(--radius-sm)',
-                            background: 'var(--bg-surface-solid)',
-                            fontSize: '0.84rem',
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontWeight: 600 }}>{oi.item_name}</div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>{oi.item_uid}</div>
-                          </div>
-                          <div style={{ textAlign: 'right' }}>
-                            <div style={{ fontWeight: 700 }}>₹{Number(oi.total_price).toFixed(2)}</div>
-                            <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>{oi.quantity}x @ ₹{Number(oi.unit_price).toFixed(2)}</div>
-                          </div>
+                return (
+                  <div
+                    className="glass-panel"
+                    style={{
+                      padding: '22px',
+                      borderRadius: 'var(--radius-lg)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '14px',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '12px' }}>
+                      <div>
+                        <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                          Order &amp; Dispatch Details • {deliveryStats.provider_mode === 'nimbuspost' ? 'NimbusPost Live' : 'Sandbox Mode'}
                         </div>
-                      ))}
+                        <div style={{ fontSize: '1.25rem', fontWeight: 800, fontFamily: 'var(--font-mono)' }}>
+                          #{selectedOrder.order_number}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        {getStatusBadge(selectedOrder.status)}
+                      </div>
                     </div>
-                  </div>
 
-                  {/* Status Actions */}
-                  <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '14px' }}>
-                    <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '8px' }}>
-                      Change Order Status
+                    {deliveryNotice && (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 'var(--radius-sm)',
+                          fontSize: '0.82rem',
+                          fontWeight: 600,
+                          background: deliveryNotice.type === 'error' ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+                          border: deliveryNotice.type === 'error' ? '1px solid rgba(239, 68, 68, 0.35)' : '1px solid rgba(16, 185, 129, 0.35)',
+                          color: deliveryNotice.type === 'error' ? '#FCA5A5' : '#6EE7B7',
+                        }}
+                      >
+                        {deliveryNotice.text}
+                      </div>
+                    )}
+
+                    {/* Customer & Delivery Address */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px' }}>
+                      <div style={{ padding: '12px 14px', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface-solid)' }}>
+                        <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '4px' }}>
+                          Customer &amp; Payment
+                        </div>
+                        <div style={{ fontWeight: 700 }}>{addr.fullName || selectedOrder.customer_name || 'Customer'}</div>
+                        <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{addr.mobile || selectedOrder.customer_mobile}</div>
+                        <div style={{ fontSize: '0.76rem', marginTop: '4px', fontWeight: 700, color: selectedOrder.payment_status === 'PAID' ? '#10B981' : '#F59E0B' }}>
+                          {selectedOrder.payment_method} • {selectedOrder.payment_status}
+                        </div>
+                      </div>
+
+                      <div style={{ padding: '12px 14px', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface-solid)' }}>
+                        <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '4px' }}>
+                          Delivery Address
+                        </div>
+                        <div style={{ fontSize: '0.82rem' }}>{addrLine}</div>
+                        {addr.landmark && (
+                          <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>Landmark: {addr.landmark}</div>
+                        )}
+                        <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '2px', fontWeight: 600 }}>
+                          {[addr.city, addr.state, addr.pincode].filter(Boolean).join(', ')}
+                        </div>
+                      </div>
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(95px, 1fr))', gap: '6px' }}>
-                      {['CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED'].map((st) => (
-                        <button
-                          key={st}
-                          type="button"
-                          onClick={() => handleStatusChange(selectedOrder.id, st)}
-                          disabled={updatingOrderId === selectedOrder.id || selectedOrder.status === st}
-                          className="btn btn-sm"
+
+                    {/* Purchased Items */}
+                    <div>
+                      <div style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '6px', display: 'flex', justifyContent: 'space-between' }}>
+                        <span>Items Ordered ({(selectedOrder.items || []).length})</span>
+                        <span>Total: ₹{Number(selectedOrder.total_amount).toFixed(2)} (Ship: ₹{Number(selectedOrder.shipping_fee || 0).toFixed(2)})</span>
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '150px', overflowY: 'auto' }}>
+                        {(selectedOrder.items || []).map((oi) => (
+                          <div
+                            key={oi.id}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              padding: '7px 10px',
+                              borderRadius: 'var(--radius-sm)',
+                              background: 'var(--bg-surface-solid)',
+                              fontSize: '0.82rem',
+                            }}
+                          >
+                            <div>
+                              <div style={{ fontWeight: 600 }}>{oi.item_name}</div>
+                              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>{oi.item_uid}</div>
+                            </div>
+                            <div style={{ textAlign: 'right' }}>
+                              <div style={{ fontWeight: 700 }}>₹{Number(oi.total_price).toFixed(2)}</div>
+                              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{oi.quantity}x @ ₹{Number(oi.unit_price).toFixed(2)}</div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Delivery Approval & NimbusPost Dispatch Workflow */}
+                    <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ fontSize: '0.76rem', fontWeight: 800, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                          NimbusPost Delivery Gate &amp; Dispatch
+                        </div>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                          Customer Sees: <strong>{selectedOrder.customer_tracking?.customer_status_label || 'Processing'}</strong>
+                        </span>
+                      </div>
+
+                      {(isPendingApproval || isBookingFailed) && ds && (
+                        <>
+                          <div
+                            style={{
+                              padding: '10px 12px',
+                              borderRadius: 'var(--radius-sm)',
+                              background: isBookingFailed ? 'rgba(239, 68, 68, 0.12)' : 'rgba(245, 158, 11, 0.12)',
+                              border: isBookingFailed ? '1px solid rgba(239, 68, 68, 0.35)' : '1px solid rgba(245, 158, 11, 0.35)',
+                              color: isBookingFailed ? '#FCA5A5' : '#FCD34D',
+                              fontSize: '0.8rem',
+                              display: 'flex',
+                              gap: '8px',
+                              alignItems: 'flex-start',
+                            }}
+                          >
+                            {isBookingFailed ? <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} /> : <Clock size={16} style={{ flexShrink: 0, marginTop: '2px' }} />}
+                            <div>
+                              {isBookingFailed ? (
+                                <>
+                                  <strong>Courier Booking Failed:</strong> {ds.last_error || 'Provider error.'} Customer still sees <strong>Processing</strong>.
+                                </>
+                              ) : (
+                                <>
+                                  <strong>Awaiting Employee Approval:</strong> No courier booking has been made. Customer sees <strong>Processing</strong> until you approve and book.
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Verified Parcel Weight & Dimensions */}
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px' }}>
+                            <div>
+                              <label style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: 700 }}>Weight (g)</label>
+                              <input
+                                type="number"
+                                min="1"
+                                value={parcelForm.weight}
+                                onChange={(e) => setParcelForm((p) => ({ ...p, weight: e.target.value }))}
+                                className="form-input"
+                                style={{ padding: '6px 8px', fontSize: '0.82rem', width: '100%' }}
+                              />
+                            </div>
+                            <div>
+                              <label style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: 700 }}>Len (cm)</label>
+                              <input
+                                type="number"
+                                min="1"
+                                value={parcelForm.length}
+                                onChange={(e) => setParcelForm((p) => ({ ...p, length: e.target.value }))}
+                                className="form-input"
+                                style={{ padding: '6px 8px', fontSize: '0.82rem', width: '100%' }}
+                              />
+                            </div>
+                            <div>
+                              <label style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: 700 }}>Brd (cm)</label>
+                              <input
+                                type="number"
+                                min="1"
+                                value={parcelForm.breadth}
+                                onChange={(e) => setParcelForm((p) => ({ ...p, breadth: e.target.value }))}
+                                className="form-input"
+                                style={{ padding: '6px 8px', fontSize: '0.82rem', width: '100%' }}
+                              />
+                            </div>
+                            <div>
+                              <label style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: 700 }}>Hgt (cm)</label>
+                              <input
+                                type="number"
+                                min="1"
+                                value={parcelForm.height}
+                                onChange={(e) => setParcelForm((p) => ({ ...p, height: e.target.value }))}
+                                className="form-input"
+                                style={{ padding: '6px 8px', fontSize: '0.82rem', width: '100%' }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Courier Selection */}
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleCheckRates(ds.id)}
+                              disabled={checkingRates || bookingOrder}
+                              className="btn btn-secondary btn-sm"
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                            >
+                              <Truck size={14} />
+                              <span>{checkingRates ? 'Checking Couriers...' : 'Check NimbusPost Courier Rates'}</span>
+                            </button>
+                            {parcelForm.courier_name && (
+                              <span style={{ fontSize: '0.76rem', color: '#38BDF8', fontWeight: 700 }}>
+                                Selected: {parcelForm.courier_name}
+                              </span>
+                            )}
+                          </div>
+
+                          {courierRates.length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '140px', overflowY: 'auto' }}>
+                              {courierRates.map((c) => {
+                                const picked = String(parcelForm.courier_id) === String(c.courier_id);
+                                return (
+                                  <button
+                                    key={c.courier_id}
+                                    type="button"
+                                    onClick={() =>
+                                      setParcelForm((p) => ({
+                                        ...p,
+                                        courier_id: c.courier_id,
+                                        courier_name: c.courier_name,
+                                        service_type: c.service_type || 'Surface',
+                                      }))
+                                    }
+                                    style={{
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      alignItems: 'center',
+                                      padding: '8px 10px',
+                                      borderRadius: 'var(--radius-sm)',
+                                      background: picked ? 'rgba(14, 165, 233, 0.16)' : 'var(--bg-surface-solid)',
+                                      border: picked ? '1px solid #0EA5E9' : '1px solid var(--border-subtle)',
+                                      color: 'var(--text-primary)',
+                                      cursor: 'pointer',
+                                      textAlign: 'left',
+                                      fontSize: '0.8rem',
+                                    }}
+                                  >
+                                    <div>
+                                      <div style={{ fontWeight: 700 }}>{c.courier_name}</div>
+                                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                        {c.service_type} • EDD: {c.edd || '3-5 Days'}
+                                      </div>
+                                    </div>
+                                    <div style={{ fontWeight: 800 }}>₹{Number(c.total_charges || 0).toFixed(2)}</div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* Approve / Reject Buttons */}
+                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleApproveAndBook(ds.id, isBookingFailed)}
+                              disabled={bookingOrder}
+                              className="btn btn-primary btn-sm"
+                              style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px', padding: '10px 14px' }}
+                            >
+                              <ShieldCheck size={16} />
+                              <span>
+                                {bookingOrder
+                                  ? 'Booking Shipment...'
+                                  : isBookingFailed
+                                    ? 'Retry Approve & Book Shipment'
+                                    : 'Approve & Book Delivery'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setShowCancelInput((v) => !v)}
+                              disabled={bookingOrder}
+                              className="btn btn-secondary btn-sm"
+                              style={{ color: '#F87171', borderColor: 'rgba(239, 68, 68, 0.35)' }}
+                            >
+                              <XCircle size={15} />
+                              <span>Reject / Cancel</span>
+                            </button>
+                          </div>
+
+                          {showCancelInput && (
+                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                              <input
+                                type="text"
+                                value={cancelReason}
+                                onChange={(e) => setCancelReason(e.target.value)}
+                                placeholder="Reason for rejecting/cancelling order..."
+                                className="form-input"
+                                style={{ flex: 1, fontSize: '0.82rem', padding: '7px 10px' }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRejectOrCancel(ds.id)}
+                                disabled={bookingOrder}
+                                className="btn btn-sm"
+                                style={{ background: '#DC2626', color: '#fff', fontWeight: 700 }}
+                              >
+                                Confirm Cancel
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {isApprovedBooked && ds && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <div
+                            style={{
+                              padding: '12px 14px',
+                              borderRadius: 'var(--radius-md)',
+                              background: 'rgba(16, 185, 129, 0.1)',
+                              border: '1px solid rgba(16, 185, 129, 0.3)',
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                              gap: '8px',
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            <div>
+                              <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>AWB Number</div>
+                              <div style={{ fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#10B981' }}>{ds.awb_number}</div>
+                            </div>
+                            <div>
+                              <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Courier Partner</div>
+                              <div style={{ fontWeight: 700 }}>{ds.courier_name || 'NimbusPost'}</div>
+                            </div>
+                            <div>
+                              <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Approved By</div>
+                              <div style={{ fontWeight: 700 }}>
+                                {ds.approved_by_name} {ds.approved_by_staff_id ? `(${ds.approved_by_staff_id})` : ''}
+                              </div>
+                            </div>
+                            <div>
+                              <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Store Receipt #</div>
+                              <div style={{ fontWeight: 700, fontFamily: 'var(--font-mono)' }}>{ds.receipt_number}</div>
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                            <button
+                              type="button"
+                              onClick={() => setReceiptModalState({ shipmentId: ds.id, labelUrl: ds.label_url })}
+                              className="btn btn-primary btn-sm"
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '9px 14px' }}
+                            >
+                              <Printer size={15} />
+                              <span>
+                                Print 4×6&quot; Store Delivery Receipt
+                                {ds.receipt_printed_count > 0 ? ` (${ds.receipt_printed_count}x)` : ''}
+                              </span>
+                            </button>
+
+                            {ds.delivery_status === 'BOOKED' && (
+                              <button
+                                type="button"
+                                onClick={() => handleGenerateManifest(ds.id)}
+                                disabled={bookingOrder}
+                                className="btn btn-secondary btn-sm"
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                              >
+                                <CheckCircle size={14} />
+                                <span>Generate Manifest</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleSyncTracking(ds.id)}
+                              disabled={bookingOrder}
+                              className="btn btn-secondary btn-sm"
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                            >
+                              <RotateCw size={14} />
+                              <span>Refresh Tracking</span>
+                            </button>
+
+                            {['BOOKED', 'MANIFESTED', 'PICKUP_SCHEDULED'].includes(ds.delivery_status) && (
+                              <button
+                                type="button"
+                                onClick={() => setShowCancelInput((v) => !v)}
+                                disabled={bookingOrder}
+                                className="btn btn-secondary btn-sm"
+                                style={{ color: '#F87171', borderColor: 'rgba(239, 68, 68, 0.35)' }}
+                              >
+                                <XCircle size={14} />
+                                <span>Cancel Shipment</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {showCancelInput && (
+                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                              <input
+                                type="text"
+                                value={cancelReason}
+                                onChange={(e) => setCancelReason(e.target.value)}
+                                placeholder="Reason for cancelling booked shipment..."
+                                className="form-input"
+                                style={{ flex: 1, fontSize: '0.82rem', padding: '7px 10px' }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRejectOrCancel(ds.id)}
+                                disabled={bookingOrder}
+                                className="btn btn-sm"
+                                style={{ background: '#DC2626', color: '#fff', fontWeight: 700 }}
+                              >
+                                Confirm Cancel
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {isCancelled && (
+                        <div
                           style={{
-                            fontSize: '0.74rem',
-                            fontWeight: 700,
-                            padding: '6px 8px',
-                            background: selectedOrder.status === st ? 'rgba(14, 165, 233, 0.2)' : 'var(--bg-surface-solid)',
-                            color: selectedOrder.status === st ? '#0EA5E9' : 'var(--text-primary)',
-                            border: selectedOrder.status === st ? '1px solid #0EA5E9' : '1px solid var(--border-subtle)',
-                            cursor: 'pointer',
+                            padding: '10px 12px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'rgba(239, 68, 68, 0.1)',
+                            border: '1px solid rgba(239, 68, 68, 0.3)',
+                            color: '#FCA5A5',
+                            fontSize: '0.82rem',
                           }}
                         >
-                          {st}
-                        </button>
-                      ))}
+                          Order / Shipment cancelled{ds?.rejection_reason ? `: ${ds.rejection_reason}` : '.'}
+                        </div>
+                      )}
                     </div>
                   </div>
-                </div>
-              ) : (
+                );
+              })() : (
                 <div className="glass-panel" style={{ padding: '40px', textAlign: 'center', color: 'var(--text-muted)', borderRadius: 'var(--radius-lg)' }}>
-                  Select an order on the left to see details and update status.
+                  Select an order on the left to review, approve, and print its 4×6&quot; delivery receipt.
                 </div>
               )}
             </div>
@@ -1708,13 +2260,13 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
                           background: isBeingDragged
                             ? 'rgba(14, 165, 233, 0.08)'
                             : isSelected
-                            ? 'rgba(14, 165, 233, 0.14)'
-                            : 'var(--bg-surface-solid)',
+                              ? 'rgba(14, 165, 233, 0.14)'
+                              : 'var(--bg-surface-solid)',
                           border: isTargetedOver
                             ? '2px dashed #0EA5E9'
                             : isSelected
-                            ? '1px solid #0EA5E9'
-                            : '1px solid var(--border-subtle)',
+                              ? '1px solid #0EA5E9'
+                              : '1px solid var(--border-subtle)',
                           opacity: isBeingDragged ? 0.45 : 1,
                           transform: isTargetedOver ? 'scale(1.02)' : 'none',
                           transition: 'all 0.18s cubic-bezier(0.2, 0.8, 0.2, 1)',
@@ -2048,8 +2600,8 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
                       border: isTargetOver
                         ? '2px dashed #0EA5E9'
                         : slide.is_active
-                        ? '1px solid var(--border-subtle)'
-                        : '1px dashed var(--border-subtle)',
+                          ? '1px solid var(--border-subtle)'
+                          : '1px dashed var(--border-subtle)',
                       background: isBeingDragged
                         ? 'rgba(14, 165, 233, 0.08)'
                         : 'var(--bg-surface-solid)',
@@ -3523,10 +4075,10 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
                         value={
                           editingDeal.ends_at
                             ? (() => {
-                                const d = new Date(editingDeal.ends_at);
-                                const tzOffset = d.getTimezoneOffset() * 60000;
-                                return new Date(d.getTime() - tzOffset).toISOString().slice(0, 16);
-                              })()
+                              const d = new Date(editingDeal.ends_at);
+                              const tzOffset = d.getTimezoneOffset() * 60000;
+                              return new Date(d.getTime() - tzOffset).toISOString().slice(0, 16);
+                            })()
                             : ''
                         }
                         onChange={(e) => {
@@ -4409,6 +4961,29 @@ export default function WebsiteManagementView({ currentUser, onBackToLauncher })
             </div>
           )}
         </div>
+      )}
+
+      {receiptModalState && (
+        <DeliveryReceiptModal
+          shipmentId={receiptModalState.shipmentId}
+          labelUrl={receiptModalState.labelUrl}
+          onClose={() => setReceiptModalState(null)}
+          onPrinted={(stats) => {
+            setSelectedOrder((prev) =>
+              prev?.delivery_shipment
+                ? {
+                  ...prev,
+                  delivery_shipment: {
+                    ...prev.delivery_shipment,
+                    receipt_printed_count: stats.receipt_printed_count,
+                    last_printed_at: stats.last_printed_at,
+                  },
+                }
+                : prev
+            );
+            loadOrders();
+          }}
+        />
       )}
     </div>
   );

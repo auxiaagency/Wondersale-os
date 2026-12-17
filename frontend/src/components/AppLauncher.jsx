@@ -34,6 +34,7 @@ import {
   ChevronDown,
   Truck,
   Globe,
+  Sparkles,
 } from 'lucide-react';
 import { isStakeholdersEnabled, onStakeholdersSettingChange } from '../utils/stakeholdersSettings';
 
@@ -130,6 +131,15 @@ export const SYSTEM_MODULES = [
     color: '#0EA5E9',
     bgGlow: 'rgba(14, 165, 233, 0.16)',
     description: 'Online store catalog & orders',
+  },
+  {
+    id: 'fragman',
+    title: 'Fragman',
+    icon: Sparkles,
+    iconSrc: '/assets/fragman-mark.png',
+    color: '#E11D48',
+    bgGlow: 'rgba(225, 29, 72, 0.16)',
+    description: 'Perfume raw materials, batches, POS & finance',
   },
   {
     id: 'settings',
@@ -250,7 +260,16 @@ function ModuleCardContent({ module: m }) {
           boxShadow: 'var(--shadow-sm)',
         }}
       >
-        <IconComponent size={32} className="app-launcher-icon" />
+        {m.iconSrc ? (
+          <img
+            src={m.iconSrc}
+            alt={m.title}
+            className="app-launcher-icon fragman-logo-adaptive"
+            style={{ width: '36px', height: '36px', objectFit: 'contain' }}
+          />
+        ) : (
+          <IconComponent size={32} className="app-launcher-icon" />
+        )}
       </div>
 
       {/* Button Title */}

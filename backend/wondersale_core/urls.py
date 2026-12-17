@@ -20,6 +20,8 @@ urlpatterns = [
     path('api/stakeholders/', include('stakeholders.urls')),
     path('api/accounting/', include('accounting.urls')),
     path('api/website/', include('website.urls')),
+    path('api/delivery/', include('delivery.urls')),
+    path('api/fragman/', include('fragman.urls')),
 ]
 
 # Custom generic error handlers that leak no system information

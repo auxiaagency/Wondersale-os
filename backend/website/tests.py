@@ -371,13 +371,25 @@ class WebsiteAPITests(TestCase):
         self.assertTrue(tracking_id)
         self.assertEqual(Decimal(str(res.data['order']['total_amount'])), Decimal("29998.00"))
 
-        # Track order
+        # Track order (must mask PENDING as PROCESSING until employee approves)
         track_res = self.client.get(f'/api/website/orders/track/{tracking_id}/')
         self.assertEqual(track_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(track_res.data['status'], 'PENDING')
+        self.assertEqual(track_res.data['status'], 'PROCESSING')
+        self.assertEqual(track_res.data['customer_status'], 'PROCESSING')
+        self.assertIsNone(track_res.data['awb_number'])
         self.assertEqual(len(track_res.data['items']), 1)
 
     def test_admin_orders_and_stats(self):
+        from staff.models import StaffRole, StaffMember
+        role = StaffRole.objects.create(name="Website Manager", allowed_modules=["website"])
+        staff = StaffMember(staff_id="WEB01", name="Web Staff", role=role, store=self.store)
+        staff.set_password("StrongStaffPass123!")
+        staff.save()
+        auth_headers = {
+            'HTTP_X_STAFF_ID': staff.staff_id,
+            'HTTP_X_SESSION_TOKEN': staff.session_token,
+        }
+
         # Create an order first
         customer = Customer.objects.create(mobile="9999999999", name="Test Admin Cust")
         order = WebsiteOrder.objects.create(
@@ -388,19 +400,25 @@ class WebsiteAPITests(TestCase):
             status="PENDING"
         )
 
-        # Test admin stats
-        stats_res = self.client.get('/api/website/admin/stats/')
+        # Unauthenticated admin request is rejected
+        unauth_res = self.client.get('/api/website/admin/stats/')
+        self.assertEqual(unauth_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Authenticated admin stats
+        stats_res = self.client.get('/api/website/admin/stats/', **auth_headers)
         self.assertEqual(stats_res.status_code, status.HTTP_200_OK)
         self.assertEqual(stats_res.data['total_listed_items'], 1)
         self.assertEqual(stats_res.data['total_orders'], 1)
         self.assertEqual(stats_res.data['pending_orders'], 1)
 
-        # Test admin order status update
-        patch_res = self.client.patch(f'/api/website/admin/orders/{order.id}/', {
-            'status': 'CONFIRMED'
-        })
-        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(patch_res.data['status'], 'CONFIRMED')
+        # Direct status bypass to CONFIRMED without delivery approval is blocked
+        bypass_res = self.client.patch(
+            f'/api/website/admin/orders/{order.id}/',
+            {'status': 'CONFIRMED'},
+            format='json',
+            **auth_headers,
+        )
+        self.assertEqual(bypass_res.status_code, status.HTTP_409_CONFLICT)
 
     def test_weight_bracket_shipping_quote_and_suggestions(self):
         from django.core.files.uploadedfile import SimpleUploadedFile

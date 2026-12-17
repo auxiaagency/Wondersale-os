@@ -33,6 +33,7 @@ const DashboardView = lazyWithRetry(() => import('./components/DashboardView'));
 const EmployeeManagementView = lazyWithRetry(() => import('./components/EmployeeManagementView'));
 const EmployeePortalView = lazyWithRetry(() => import('./components/EmployeePortalView'));
 const WebsiteManagementView = lazyWithRetry(() => import('./components/WebsiteManagementView'));
+const FragmanShell = lazyWithRetry(() => import('./fragman/FragmanShell'));
 
 // Lazy-loaded modals
 const ItemDetailModal = lazyWithRetry(() => import('./components/ItemDetailModal'));
@@ -110,7 +111,7 @@ export default function App() {
   const validViews = [
     'launcher', 'inventory', 'staff', 'settings', 'suppliers', 'employee_management',
     'billing', 'customers', ...(stakeholdersActive ? ['stakeholders'] : []),
-    'accounting', 'dashboard', 'assets', 'employee_portal', 'website',
+    'accounting', 'dashboard', 'assets', 'employee_portal', 'website', 'fragman',
   ];
 
   // Helper to extract requested view from URL (pathname or hash)
@@ -717,6 +718,13 @@ export default function App() {
 
           {activeView === 'website' && isModuleAccessible(currentUser, 'website') && (
             <WebsiteManagementView
+              currentUser={currentUser}
+              onBackToLauncher={() => handleNavigate('launcher')}
+            />
+          )}
+
+          {activeView === 'fragman' && isModuleAccessible(currentUser, 'fragman') && (
+            <FragmanShell
               currentUser={currentUser}
               onBackToLauncher={() => handleNavigate('launcher')}
             />

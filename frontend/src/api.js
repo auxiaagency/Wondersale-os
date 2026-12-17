@@ -4014,6 +4014,187 @@ export async function uploadShopByCategoryImage(file) {
   return res.json();
 }
 
+// ==============================================================================
+// DELIVERY SYSTEM & NIMBUSPOST DISPATCH API
+// ==============================================================================
+
+export async function fetchDeliveryStats() {
+  const res = await fetch('/api/delivery/stats/', {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to fetch delivery stats'));
+  }
+  return res.json();
+}
+
+export async function fetchDeliveryShipments(params = {}) {
+  const qs = new URLSearchParams();
+  if (params.approval_status) qs.append('approval_status', params.approval_status);
+  if (params.delivery_status) qs.append('delivery_status', params.delivery_status);
+  if (params.search) qs.append('search', params.search);
+  if (params.page) qs.append('page', params.page);
+  const res = await fetch(`/api/delivery/shipments/?${qs.toString()}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to fetch delivery shipments'));
+  }
+  return res.json();
+}
+
+export async function fetchDeliveryShipmentDetail(shipmentId) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to fetch shipment details'));
+  }
+  return res.json();
+}
+
+export async function checkDeliveryRates(shipmentId, payload = {}) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/check-rates/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to check courier serviceability'));
+  }
+  return res.json();
+}
+
+export async function approveAndBookDelivery(shipmentId, payload = {}) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/approve/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.detail || data.message || 'Failed to approve & book delivery');
+    err.shipment = data.shipment;
+    throw err;
+  }
+  return data;
+}
+
+export async function retryDeliveryBooking(shipmentId, payload = {}) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/retry-booking/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.detail || data.message || 'Failed to retry shipment booking');
+    err.shipment = data.shipment;
+    throw err;
+  }
+  return data;
+}
+
+export async function rejectOrCancelDelivery(shipmentId, reason = '') {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/reject/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ reason }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to cancel shipment'));
+  }
+  return res.json();
+}
+
+export async function generateDeliveryManifest(shipmentId) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/manifest/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to generate manifest'));
+  }
+  return res.json();
+}
+
+export async function syncDeliveryTracking(shipmentId) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/sync-tracking/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to synchronize tracking'));
+  }
+  return res.json();
+}
+
+export async function fetchDeliveryReceiptData(shipmentId) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/receipt-data/`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to load store delivery receipt'));
+  }
+  return res.json();
+}
+
+export async function markDeliveryReceiptPrinted(shipmentId) {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/mark-printed/`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to record receipt print'));
+  }
+  return res.json();
+}
+
+export async function downloadDeliveryReceiptPdf(shipmentId, filenameBase = 'Delivery_Receipt_4x6') {
+  const res = await fetch(`/api/delivery/shipments/${shipmentId}/receipt-pdf/?download=1`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to download 4x6 delivery receipt PDF'));
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${String(filenameBase).replace(/[^\w-]/g, '_')}.pdf`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return true;
+}
+
+export async function fetchPickupWarehouses() {
+  const res = await fetch('/api/delivery/warehouses/', {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to fetch pickup warehouses'));
+  }
+  return res.json();
+}
+
+export async function updatePickupWarehouse(payload) {
+  const res = await fetch('/api/delivery/warehouses/', {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseApiError(res, 'Failed to update pickup warehouse'));
+  }
+  return res.json();
+}
+
+
 
 
 

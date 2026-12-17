@@ -1,5 +1,6 @@
 from decimal import Decimal
 from rest_framework import serializers
+from delivery.serializers import DeliveryShipmentSummarySerializer
 from inventory.models import Item, ItemImage, Category, SubCategory
 from .models import Customer, WebsiteOrder, WebsiteOrderItem
 
@@ -102,6 +103,8 @@ class WebsiteOrderSerializer(serializers.ModelSerializer):
     items = WebsiteOrderItemSerializer(many=True, read_only=True)
     customer_mobile = serializers.CharField(source='customer.mobile', read_only=True)
     customer_name = serializers.CharField(source='customer.name', read_only=True)
+    delivery_shipment = DeliveryShipmentSummarySerializer(read_only=True)
+    customer_tracking = serializers.SerializerMethodField()
 
     class Meta:
         model = WebsiteOrder
@@ -112,6 +115,7 @@ class WebsiteOrderSerializer(serializers.ModelSerializer):
             'customer',
             'customer_mobile',
             'customer_name',
+            'store',
             'status',
             'total_amount',
             'shipping_fee',
@@ -123,7 +127,11 @@ class WebsiteOrderSerializer(serializers.ModelSerializer):
             'payment_status',
             'payment_id',
             'notes',
+            'stock_deducted',
+            'stock_restored',
             'items',
+            'delivery_shipment',
+            'customer_tracking',
             'created_at',
             'updated_at',
         ]
@@ -134,6 +142,121 @@ class WebsiteOrderSerializer(serializers.ModelSerializer):
             'customer',
             'created_at',
             'updated_at',
+        ]
+
+    def get_customer_tracking(self, obj):
+        return obj.get_customer_tracking_state()
+
+
+class PublicOrderTrackingSerializer(serializers.ModelSerializer):
+    """
+    Customer-facing order serialization.
+    Enforces strict 'PROCESSING' status masking until employee approval + booking succeed.
+    """
+    items = WebsiteOrderItemSerializer(many=True, read_only=True)
+    customer_mobile = serializers.CharField(source='customer.mobile', read_only=True)
+    customer_name = serializers.CharField(source='customer.name', read_only=True)
+    status = serializers.SerializerMethodField()
+    customer_status = serializers.SerializerMethodField()
+    customer_status_label = serializers.SerializerMethodField()
+    customer_status_message = serializers.SerializerMethodField()
+    awb_number = serializers.SerializerMethodField()
+    courier_name = serializers.SerializerMethodField()
+    etd = serializers.SerializerMethodField()
+    is_approved = serializers.SerializerMethodField()
+    tracking_events = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WebsiteOrder
+        fields = [
+            'id',
+            'order_number',
+            'tracking_id',
+            'customer_mobile',
+            'customer_name',
+            'status',
+            'customer_status',
+            'customer_status_label',
+            'customer_status_message',
+            'is_approved',
+            'awb_number',
+            'courier_name',
+            'etd',
+            'total_amount',
+            'shipping_fee',
+            'total_weight_grams',
+            'shipping_zone',
+            'shipping_bracket_label',
+            'delivery_address',
+            'payment_method',
+            'payment_status',
+            'items',
+            'tracking_events',
+            'created_at',
+            'updated_at',
+        ]
+
+    def _state(self, obj):
+        cache_attr = '_cached_customer_tracking_state'
+        if not hasattr(obj, cache_attr):
+            setattr(obj, cache_attr, obj.get_customer_tracking_state())
+        return getattr(obj, cache_attr)
+
+    def get_status(self, obj):
+        return self._state(obj)['customer_status']
+
+    def get_customer_status(self, obj):
+        return self._state(obj)['customer_status']
+
+    def get_customer_status_label(self, obj):
+        return self._state(obj)['customer_status_label']
+
+    def get_customer_status_message(self, obj):
+        return self._state(obj)['customer_status_message']
+
+    def get_awb_number(self, obj):
+        return self._state(obj)['awb_number']
+
+    def get_courier_name(self, obj):
+        return self._state(obj)['courier_name']
+
+    def get_etd(self, obj):
+        return self._state(obj)['etd']
+
+    def get_is_approved(self, obj):
+        return self._state(obj)['is_approved']
+
+    def get_tracking_events(self, obj):
+        state = self._state(obj)
+        if not state['is_approved']:
+            if state['customer_status'] == 'CANCELLED':
+                return [{
+                    'status_code': 'CANCELLED',
+                    'status_label': 'Cancelled',
+                    'location': '',
+                    'remarks': state['customer_status_message'],
+                    'event_time': obj.updated_at.isoformat() if obj.updated_at else obj.created_at.isoformat(),
+                }]
+            return [{
+                'status_code': 'PROCESSING',
+                'status_label': 'Processing',
+                'location': 'Store Fulfillment Hub',
+                'remarks': state['customer_status_message'],
+                'event_time': obj.created_at.isoformat() if obj.created_at else None,
+            }]
+
+        shipment = getattr(obj, 'delivery_shipment', None)
+        if not shipment:
+            return []
+        return [
+            {
+                'status_code': ev.status_code,
+                'status_label': ev.status_label,
+                'location': ev.location,
+                'remarks': ev.remarks,
+                'event_time': ev.event_time.isoformat() if ev.event_time else None,
+            }
+            for ev in shipment.tracking_events.order_by('-event_time', '-id')
         ]
 
 

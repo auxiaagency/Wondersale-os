@@ -45,7 +45,7 @@ def ensure_default_roles_and_owner() -> StaffMember:
             'is_owner': True,
             'allowed_modules': [
                 'dashboard', 'inventory', 'staff', 'billing', 'accounting',
-                'stakeholders', 'customers', 'settings', 'suppliers'
+                'stakeholders', 'customers', 'website', 'settings', 'suppliers', 'fragman'
             ],
             'can_access_inventory': True,
             'can_adjust_stock': True,
@@ -57,7 +57,7 @@ def ensure_default_roles_and_owner() -> StaffMember:
     owner_role.is_owner = True
     owner_role.allowed_modules = [
         'dashboard', 'inventory', 'staff', 'billing', 'accounting',
-        'stakeholders', 'customers', 'settings', 'suppliers'
+        'stakeholders', 'customers', 'website', 'settings', 'suppliers', 'fragman'
     ]
     owner_role.can_access_inventory = True
     owner_role.can_adjust_stock = True

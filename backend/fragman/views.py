@@ -1,0 +1,1068 @@
+import io
+from decimal import Decimal
+from django.db import transaction
+from django.db.models import Q, Count, Sum
+from django.http import HttpResponse
+from django.utils import timezone
+from rest_framework import viewsets, status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.exceptions import ValidationError
+
+from .models import (
+    FragmanSequence,
+    FragmanStoreConfig,
+    FragmanRawMaterial,
+    FragmanRawMaterialMovement,
+    FragmanPerfumePreset,
+    FragmanProduct,
+    FragmanProductionBatch,
+    FragmanCustomer,
+    FragmanVIPCardTransaction,
+    FragmanSaleOrder,
+    FragmanSaleOrderItem,
+    FragmanOrderPaymentTransaction,
+    FragmanSaleOrderEditLog,
+    FragmanCounterPayout,
+    FragmanDailyRegisterShift,
+    FragmanOperatingExpense,
+    FragmanOwnerExpenseRecord,
+    FragmanExpenseAttachment,
+)
+from .serializers import (
+    FragmanStoreConfigSerializer,
+    FragmanRawMaterialSerializer,
+    FragmanRawMaterialMovementSerializer,
+    FragmanPerfumePresetSerializer,
+    FragmanProductSerializer,
+    FragmanProductionBatchSerializer,
+    FragmanCustomerSerializer,
+    FragmanSaleOrderSerializer,
+    FragmanCounterPayoutSerializer,
+    FragmanDailyRegisterShiftSerializer,
+    FragmanOperatingExpenseSerializer,
+    FragmanOwnerExpenseRecordSerializer,
+)
+from .permissions import HasFragmanAccess, is_fragman_admin_or_owner, is_fragman_head_cashier_or_owner
+from .services.production import produce_perfume_batches, reverse_production_batch
+from .services.analytics import compute_fragman_financial_analysis, compute_fragman_product_analytics
+from .whatsapp_service import send_fragman_whatsapp_receipt
+
+
+def _staff_meta(request):
+    staff = getattr(request, 'staff_member', None)
+    return (
+        getattr(staff, 'staff_id', '') or '',
+        getattr(staff, 'name', '') or 'Staff',
+    )
+
+
+class FragmanStoreConfigView(APIView):
+    permission_classes = [HasFragmanAccess]
+
+    def get(self, request):
+        cfg = FragmanStoreConfig.get_active_config()
+        return Response(FragmanStoreConfigSerializer(cfg).data)
+
+    def patch(self, request):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_admin_or_owner(staff):
+            return Response(
+                {"detail": "Only Owners or Managers can update Fragman store & print settings."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        cfg = FragmanStoreConfig.get_active_config()
+        serializer = FragmanStoreConfigSerializer(cfg, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+    put = patch
+
+
+class FragmanOverviewView(APIView):
+    permission_classes = [HasFragmanAccess]
+
+    def get(self, request):
+        raw_materials = FragmanRawMaterial.objects.filter(is_active=True)
+        oils_ml = raw_materials.filter(material_type=FragmanRawMaterial.TYPE_OIL).aggregate(t=Sum('stock_qty'))['t'] or Decimal('0.000')
+        alcohol_ml = raw_materials.filter(material_type=FragmanRawMaterial.TYPE_ALCOHOL).aggregate(t=Sum('stock_qty'))['t'] or Decimal('0.000')
+        low_stock_count = sum(1 for rm in raw_materials if Decimal(rm.stock_qty) <= Decimal(rm.low_stock_threshold))
+        raw_value = sum((Decimal(rm.stock_qty) * Decimal(rm.cost_per_unit) for rm in raw_materials), Decimal('0.00')).quantize(Decimal('0.01'))
+
+        active_batches = FragmanProductionBatch.objects.filter(
+            status=FragmanProductionBatch.STATUS_ACTIVE,
+            bottles_remaining__gt=0,
+        )
+        finished_oil_ml = Decimal('0.000')
+        in_store_ml = Decimal('0.000')
+        in_storage_ml = Decimal('0.000')
+        by_perfume = {}
+
+        for b in active_batches:
+            rem_ml = Decimal(b.bottles_remaining) * Decimal(b.bottle_size_ml_snapshot)
+            finished_oil_ml += rem_ml
+            if b.location == FragmanProductionBatch.LOCATION_STORAGE:
+                in_storage_ml += rem_ml
+            else:
+                in_store_ml += rem_ml
+
+            pname = b.preset_name_snapshot or 'Other'
+            if pname not in by_perfume:
+                by_perfume[pname] = {
+                    'preset_id': b.preset_id,
+                    'perfume_name': pname,
+                    'total_ml': Decimal('0.000'),
+                    'in_store_ml': Decimal('0.000'),
+                    'in_storage_ml': Decimal('0.000'),
+                    'active_batches': 0,
+                }
+            by_perfume[pname]['total_ml'] += rem_ml
+            if b.location == FragmanProductionBatch.LOCATION_STORAGE:
+                by_perfume[pname]['in_storage_ml'] += rem_ml
+            else:
+                by_perfume[pname]['in_store_ml'] += rem_ml
+            by_perfume[pname]['active_batches'] += 1
+
+        finished_by_perfume = sorted(
+            [
+                {
+                    'preset_id': v['preset_id'],
+                    'perfume_name': v['perfume_name'],
+                    'total_ml': float(v['total_ml']),
+                    'in_store_ml': float(v['in_store_ml']),
+                    'in_storage_ml': float(v['in_storage_ml']),
+                    'active_batches': v['active_batches'],
+                }
+                for v in by_perfume.values()
+            ],
+            key=lambda x: -x['total_ml'],
+        )
+
+        sales_qs = FragmanSaleOrder.objects.filter(is_superseded=False).exclude(status='cancelled')
+        total_sales_count = sales_qs.count()
+        total_revenue = sales_qs.exclude(status='refunded').aggregate(t=Sum('total_amount'))['t'] or Decimal('0.00')
+
+        return Response({
+            'raw_materials_count': raw_materials.count(),
+            'oils_stock_ml': float(oils_ml),
+            'alcohol_stock_ml': float(alcohol_ml),
+            'raw_inventory_value': float(raw_value),
+            'low_stock_count': low_stock_count,
+            'finished_oil_ml': float(finished_oil_ml),
+            'in_store_ml': float(in_store_ml),
+            'in_storage_ml': float(in_storage_ml),
+            'finished_by_perfume': finished_by_perfume,
+            'active_batches_count': active_batches.count(),
+            'total_sales_count': total_sales_count,
+            'total_revenue': float(total_revenue),
+        })
+
+
+class FragmanRawMaterialViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanRawMaterialSerializer
+
+    def get_queryset(self):
+        qs = FragmanRawMaterial.objects.all()
+        mtype = self.request.query_params.get('material_type')
+        search = (self.request.query_params.get('search') or '').strip()
+        active_only = self.request.query_params.get('active_only', 'true').lower()
+        if active_only == 'true':
+            qs = qs.filter(is_active=True)
+        if mtype and mtype != 'all':
+            qs = qs.filter(material_type=mtype)
+        if search:
+            qs = qs.filter(Q(name__icontains=search) | Q(sku__icontains=search) | Q(supplier_name__icontains=search))
+        return qs
+
+    def perform_create(self, serializer):
+        rm = serializer.save()
+        if Decimal(rm.stock_qty or 0) > 0:
+            staff_id, staff_name = _staff_meta(self.request)
+            FragmanRawMaterialMovement.objects.create(
+                raw_material=rm,
+                movement_type=FragmanRawMaterialMovement.MOVE_PURCHASE,
+                quantity_change=rm.stock_qty,
+                balance_after=rm.stock_qty,
+                unit_cost_snapshot=rm.cost_per_unit,
+                total_cost_impact=(Decimal(rm.stock_qty) * Decimal(rm.cost_per_unit)).quantize(Decimal('0.01')),
+                reference='INITIAL-STOCK',
+                performed_by_staff_id=staff_id,
+                performed_by_name=staff_name,
+                notes='Initial stock on creation',
+            )
+
+    @action(detail=True, methods=['post'])
+    def restock(self, request, pk=None):
+        """
+        Adds stock to a raw material and recalculates weighted-average cost_per_unit.
+        Accepts either `unit_cost` OR `total_cost` + `quantity`.
+        """
+        staff_id, staff_name = _staff_meta(request)
+        try:
+            qty = Decimal(str(request.data.get('quantity', '0')))
+        except Exception:
+            raise ValidationError({"quantity": "Invalid quantity."})
+        if qty <= 0:
+            raise ValidationError({"quantity": "Restock quantity must be positive."})
+
+        total_cost_raw = request.data.get('total_cost')
+        unit_cost_raw = request.data.get('unit_cost')
+        reference = (request.data.get('reference') or '').strip()
+        notes = (request.data.get('notes') or '').strip()
+
+        with transaction.atomic():
+            rm = FragmanRawMaterial.objects.select_for_update().get(pk=pk)
+            if total_cost_raw not in (None, ''):
+                total_cost = Decimal(str(total_cost_raw))
+                new_unit_cost = (total_cost / qty).quantize(Decimal('0.0001'))
+            elif unit_cost_raw not in (None, ''):
+                new_unit_cost = Decimal(str(unit_cost_raw)).quantize(Decimal('0.0001'))
+                total_cost = (qty * new_unit_cost).quantize(Decimal('0.01'))
+            else:
+                new_unit_cost = Decimal(rm.cost_per_unit)
+                total_cost = (qty * new_unit_cost).quantize(Decimal('0.01'))
+
+            old_qty = Decimal(rm.stock_qty or 0)
+            old_val = old_qty * Decimal(rm.cost_per_unit or 0)
+            new_qty = (old_qty + qty).quantize(Decimal('0.001'))
+            weighted_cost = ((old_val + total_cost) / new_qty).quantize(Decimal('0.0001')) if new_qty > 0 else new_unit_cost
+
+            rm.stock_qty = new_qty
+            rm.cost_per_unit = weighted_cost
+            rm.save(update_fields=['stock_qty', 'cost_per_unit', 'updated_at'])
+
+            FragmanRawMaterialMovement.objects.create(
+                raw_material=rm,
+                movement_type=FragmanRawMaterialMovement.MOVE_PURCHASE,
+                quantity_change=qty,
+                balance_after=new_qty,
+                unit_cost_snapshot=new_unit_cost,
+                total_cost_impact=total_cost,
+                reference=reference or 'RESTOCK',
+                performed_by_staff_id=staff_id,
+                performed_by_name=staff_name,
+                notes=notes or f"Restocked {qty} {rm.unit} @ ₹{new_unit_cost}/{rm.unit}",
+            )
+        return Response(FragmanRawMaterialSerializer(rm).data)
+
+    @action(detail=True, methods=['post'])
+    def adjust(self, request, pk=None):
+        """Manual stock adjustment or wastage write-off."""
+        staff_id, staff_name = _staff_meta(request)
+        try:
+            delta = Decimal(str(request.data.get('quantity_change', '0')))
+        except Exception:
+            raise ValidationError({"quantity_change": "Invalid adjustment amount."})
+        if delta == 0:
+            raise ValidationError({"quantity_change": "Adjustment cannot be zero."})
+        mtype = request.data.get('movement_type') or (
+            FragmanRawMaterialMovement.MOVE_WASTAGE if delta < 0 else FragmanRawMaterialMovement.MOVE_ADJUSTMENT
+        )
+        notes = (request.data.get('notes') or '').strip()
+
+        with transaction.atomic():
+            rm = FragmanRawMaterial.objects.select_for_update().get(pk=pk)
+            new_qty = (Decimal(rm.stock_qty) + delta).quantize(Decimal('0.001'))
+            if new_qty < 0:
+                raise ValidationError({"detail": f"Cannot deduct {abs(delta)} {rm.unit}; only {rm.stock_qty} {rm.unit} available."})
+            rm.stock_qty = new_qty
+            rm.save(update_fields=['stock_qty', 'updated_at'])
+
+            FragmanRawMaterialMovement.objects.create(
+                raw_material=rm,
+                movement_type=mtype,
+                quantity_change=delta,
+                balance_after=new_qty,
+                unit_cost_snapshot=rm.cost_per_unit,
+                total_cost_impact=(delta * Decimal(rm.cost_per_unit)).quantize(Decimal('0.01')),
+                reference=request.data.get('reference') or 'ADJUSTMENT',
+                performed_by_staff_id=staff_id,
+                performed_by_name=staff_name,
+                notes=notes,
+            )
+        return Response(FragmanRawMaterialSerializer(rm).data)
+
+
+class FragmanRawMaterialMovementViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanRawMaterialMovementSerializer
+
+    def get_queryset(self):
+        qs = FragmanRawMaterialMovement.objects.select_related('raw_material').all()
+        rm_id = self.request.query_params.get('raw_material')
+        if rm_id:
+            qs = qs.filter(raw_material_id=rm_id)
+        return qs[:300]
+
+
+class FragmanPerfumePresetViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanPerfumePresetSerializer
+
+    def get_queryset(self):
+        qs = FragmanPerfumePreset.objects.prefetch_related('ingredients__raw_material', 'bottle_products').all()
+        search = (self.request.query_params.get('search') or '').strip()
+        if search:
+            qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search))
+        return qs
+
+    @action(detail=True, methods=['post'])
+    def produce(self, request, pk=None):
+        """
+        Produces individual bottle batches for this perfume preset.
+        Deducts exact % of oils & alcohol (and optional bottle packaging) atomically,
+        and creates a separate FragmanProductionBatch per bottle size.
+        """
+        allocations = request.data.get('allocations', [])
+        notes = request.data.get('notes', '')
+        staff = getattr(request, 'staff_member', None)
+        batches = produce_perfume_batches(
+            preset_id=pk,
+            allocations=allocations,
+            staff=staff,
+            notes=notes,
+        )
+        return Response({
+            'created_count': len(batches),
+            'batches': FragmanProductionBatchSerializer(batches, many=True).data,
+        }, status=status.HTTP_201_CREATED)
+
+
+class FragmanProductionBatchViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanProductionBatchSerializer
+
+    def get_queryset(self):
+        qs = FragmanProductionBatch.objects.select_related('preset', 'product').all()
+        product_id = self.request.query_params.get('product')
+        preset_id = self.request.query_params.get('preset')
+        status_filter = self.request.query_params.get('status')
+        location_filter = self.request.query_params.get('location')
+        search = (self.request.query_params.get('search') or '').strip()
+        if product_id:
+            qs = qs.filter(product_id=product_id)
+        if preset_id:
+            qs = qs.filter(preset_id=preset_id)
+        if status_filter and status_filter != 'all':
+            qs = qs.filter(status=status_filter)
+        if location_filter and location_filter != 'all':
+            qs = qs.filter(location=location_filter)
+        if search:
+            qs = qs.filter(
+                Q(batch_number__icontains=search)
+                | Q(preset_name_snapshot__icontains=search)
+                | Q(product_name_snapshot__icontains=search)
+            )
+        return qs
+
+    @action(detail=True, methods=['post'], url_path='toggle-location')
+    def toggle_location(self, request, pk=None):
+        batch = self.get_object()
+        requested = request.data.get('location')
+        if requested in (FragmanProductionBatch.LOCATION_STORE, FragmanProductionBatch.LOCATION_STORAGE):
+            batch.location = requested
+        else:
+            batch.location = (
+                FragmanProductionBatch.LOCATION_STORAGE
+                if batch.location == FragmanProductionBatch.LOCATION_STORE
+                else FragmanProductionBatch.LOCATION_STORE
+            )
+        batch.save(update_fields=['location'])
+        return Response(FragmanProductionBatchSerializer(batch).data)
+
+    @action(detail=True, methods=['post'])
+    def reverse(self, request, pk=None):
+        staff = getattr(request, 'staff_member', None)
+        reason = (request.data.get('reason') or '').strip()
+        batch = reverse_production_batch(pk, staff=staff, reason=reason)
+        return Response(FragmanProductionBatchSerializer(batch).data)
+
+
+class FragmanProductViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanProductSerializer
+
+    def get_queryset(self):
+        qs = FragmanProduct.objects.select_related('preset', 'packaging_material').annotate(
+            _active_batches_count=Count(
+                'production_batches',
+                filter=Q(
+                    production_batches__status=FragmanProductionBatch.STATUS_ACTIVE,
+                    production_batches__bottles_remaining__gt=0,
+                ),
+            )
+        )
+        preset_id = self.request.query_params.get('preset')
+        search = (self.request.query_params.get('search') or '').strip()
+        active_only = self.request.query_params.get('active_only', 'true').lower()
+        if active_only == 'true':
+            qs = qs.filter(is_active=True)
+        if preset_id:
+            qs = qs.filter(preset_id=preset_id)
+        if search:
+            qs = qs.filter(Q(name__icontains=search) | Q(uid__icontains=search) | Q(preset__name__icontains=search))
+        return qs
+
+    @action(detail=True, methods=['get'])
+    def batches(self, request, pk=None):
+        """Returns all in-stock batches for this bottle SKU (used by POS Batch Selection Popup)."""
+        batches = (
+            FragmanProductionBatch.objects
+            .filter(
+                product_id=pk,
+                status=FragmanProductionBatch.STATUS_ACTIVE,
+                bottles_remaining__gt=0,
+            )
+            .order_by('made_at', 'id')
+        )
+        return Response(FragmanProductionBatchSerializer(batches, many=True).data)
+
+    @action(detail=False, methods=['get'], url_path='by-uid')
+    def by_uid(self, request):
+        uid = (request.query_params.get('uid') or '').strip()
+        if not uid:
+            return Response({"detail": "UID is required."}, status=status.HTTP_400_BAD_REQUEST)
+        prod = FragmanProduct.objects.filter(uid__iexact=uid, is_active=True).first()
+        if not prod:
+            return Response({"detail": f"No Fragman product found for UID '{uid}'."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(FragmanProductSerializer(prod).data)
+
+    @action(detail=True, methods=['get'])
+    def barcode(self, request, pk=None):
+        import barcode as pybarcode
+        from barcode.writer import ImageWriter
+        prod = self.get_object()
+        code128 = pybarcode.get_barcode_class('code128')
+        buf = io.BytesIO()
+        code128(prod.uid, writer=ImageWriter()).write(buf, options={'module_height': 10.0, 'font_size': 9, 'text_distance': 3.5})
+        buf.seek(0)
+        return HttpResponse(buf.getvalue(), content_type='image/png')
+
+
+class FragmanCustomerViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanCustomerSerializer
+
+    def get_queryset(self):
+        qs = FragmanCustomer.objects.all()
+        search = (self.request.query_params.get('search') or '').strip()
+        if search:
+            qs = qs.filter(Q(name__icontains=search) | Q(phone__icontains=search) | Q(vip_card_uid__icontains=search))
+        return qs
+
+    @action(detail=False, methods=['get'])
+    def lookup(self, request):
+        q = (request.query_params.get('q') or request.query_params.get('phone') or '').strip()
+        if not q:
+            return Response([])
+        qs = FragmanCustomer.objects.filter(
+            Q(phone__icontains=q) | Q(name__icontains=q) | Q(vip_card_uid__iexact=q)
+        )[:10]
+        return Response(FragmanCustomerSerializer(qs, many=True).data)
+
+    @action(detail=False, methods=['get'], url_path='by-card')
+    def by_card(self, request):
+        uid = (request.query_params.get('uid') or '').strip()
+        cust = FragmanCustomer.objects.filter(vip_card_uid__iexact=uid).first()
+        if not cust:
+            return Response({"detail": "VIP card not linked to any Fragman customer."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(FragmanCustomerSerializer(cust).data)
+
+    @action(detail=True, methods=['post'], url_path='recharge-vip')
+    def recharge_vip(self, request, pk=None):
+        staff_id, staff_name = _staff_meta(request)
+        try:
+            amt = Decimal(str(request.data.get('amount', '0')))
+        except Exception:
+            raise ValidationError({"amount": "Invalid amount."})
+        if amt <= 0:
+            raise ValidationError({"amount": "Recharge amount must be positive."})
+        pm = request.data.get('payment_method', 'cash')
+
+        with transaction.atomic():
+            cust = FragmanCustomer.objects.select_for_update().get(pk=pk)
+            cust.vip_balance = (Decimal(cust.vip_balance or 0) + amt).quantize(Decimal('0.01'))
+            cust.save(update_fields=['vip_balance', 'updated_at'])
+            FragmanVIPCardTransaction.objects.create(
+                customer=cust,
+                transaction_type='recharge',
+                amount=amt,
+                payment_method=pm,
+                balance_after=cust.vip_balance,
+                reference='RECHARGE',
+                staff_name=staff_name,
+            )
+        return Response(FragmanCustomerSerializer(cust).data)
+
+
+class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
+    """
+    Fragman POS Sale Orders, Checkout, Returns/Exchanges, Past-Bill Edits, Due Payments & WhatsApp.
+    No past-bill historical inwarding endpoints exist here.
+    """
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanSaleOrderSerializer
+
+    def get_queryset(self):
+        qs = FragmanSaleOrder.objects.select_related('customer', 'register_shift').prefetch_related('items', 'payments', 'edit_logs').all()
+        search = (self.request.query_params.get('search') or '').strip()
+        shift_id = self.request.query_params.get('register_shift')
+        status_filter = self.request.query_params.get('status')
+        include_superseded = self.request.query_params.get('include_superseded', 'false').lower() == 'true'
+        if not include_superseded:
+            qs = qs.filter(is_superseded=False)
+        if shift_id:
+            qs = qs.filter(register_shift_id=shift_id)
+        if status_filter and status_filter != 'all':
+            qs = qs.filter(status=status_filter)
+        if search:
+            qs = qs.filter(
+                Q(invoice_number__icontains=search)
+                | Q(customer_phone__icontains=search)
+                | Q(customer_name__icontains=search)
+                | Q(items__batch_number_snapshot__icontains=search)
+            ).distinct()
+        return qs
+
+    @action(detail=False, methods=['post'])
+    def checkout(self, request):
+        staff_id, staff_name = _staff_meta(request)
+        data = request.data
+        items_payload = data.get('items', [])
+        if not items_payload:
+            raise ValidationError({"items": "Cart cannot be empty."})
+
+        customer_phone = (data.get('customer_phone') or '').strip()
+        customer_name = (data.get('customer_name') or '').strip()
+        customer_email = (data.get('customer_email') or '').strip()
+        customer_gst = (data.get('customer_gst_number') or '').strip()
+        payment_method = (data.get('payment_method') or 'cash').lower()
+        discount_amount = Decimal(str(data.get('discount_amount') or '0'))
+        vip_discount_amount = Decimal(str(data.get('vip_discount_amount') or '0'))
+        vip_card_uid = (data.get('vip_card_uid') or '').strip()
+        split_cash = Decimal(str(data.get('split_cash_amount') or '0'))
+        split_upi = Decimal(str(data.get('split_upi_amount') or '0'))
+        notes = (data.get('notes') or '').strip()
+
+        with transaction.atomic():
+            active_shift = FragmanDailyRegisterShift.objects.filter(status=FragmanDailyRegisterShift.STATUS_OPEN).order_by('-opened_at').first()
+
+            customer = None
+            if customer_phone:
+                customer, _ = FragmanCustomer.objects.get_or_create(
+                    phone=customer_phone,
+                    defaults={'name': customer_name, 'email': customer_email, 'gst_number': customer_gst},
+                )
+                updated_fields = []
+                if customer_name and not customer.name:
+                    customer.name = customer_name
+                    updated_fields.append('name')
+                if customer_email and not customer.email:
+                    customer.email = customer_email
+                    updated_fields.append('email')
+                if customer_gst and not customer.gst_number:
+                    customer.gst_number = customer_gst
+                    updated_fields.append('gst_number')
+                if updated_fields:
+                    customer.save(update_fields=updated_fields)
+
+            today_str = timezone.localtime().strftime('%Y%m%d')
+            seq = FragmanSequence.get_next_val(f'seq_FRG_INV_{today_str}')
+            invoice_number = f"FRG-INV-{today_str}-{seq:04d}"
+
+            product_ids = sorted({int(row['product_id']) for row in items_payload})
+            batch_ids = sorted({int(row['batch_id']) for row in items_payload if row.get('batch_id')})
+
+            products_map = {
+                p.id: p
+                for p in FragmanProduct.objects.select_for_update().select_related('preset').filter(id__in=product_ids).order_by('id')
+            }
+            batches_map = {
+                b.id: b
+                for b in FragmanProductionBatch.objects.select_for_update().filter(id__in=batch_ids).order_by('id')
+            }
+
+            subtotal = Decimal('0.00')
+            line_records = []
+
+            for row in items_payload:
+                pid = int(row['product_id'])
+                qty = int(row.get('quantity', 1))
+                if qty <= 0:
+                    raise ValidationError({"items": "Item quantity must be at least 1."})
+                prod = products_map.get(pid)
+                if not prod:
+                    raise ValidationError({"items": f"Product #{pid} not found."})
+
+                bid = row.get('batch_id')
+                batch = batches_map.get(int(bid)) if bid else None
+                if not batch:
+                    # Fallback to oldest active batch if omitted
+                    batch = (
+                        FragmanProductionBatch.objects
+                        .select_for_update()
+                        .filter(product_id=pid, status=FragmanProductionBatch.STATUS_ACTIVE, bottles_remaining__gte=qty)
+                        .order_by('made_at', 'id')
+                        .first()
+                    )
+                if not batch:
+                    raise ValidationError({"detail": f"No active batch with {qty} bottle(s) remaining for {prod.name}."})
+                if batch.product_id != prod.id:
+                    raise ValidationError({"detail": f"Batch {batch.batch_number} does not match product {prod.name}."})
+                if batch.bottles_remaining < qty:
+                    raise ValidationError({"detail": f"Batch {batch.batch_number} only has {batch.bottles_remaining} bottle(s) remaining."})
+
+                unit_price = Decimal(str(row.get('unit_selling_price', prod.selling_price))).quantize(Decimal('0.01'))
+                line_total = (unit_price * Decimal(qty)).quantize(Decimal('0.01'))
+                subtotal += line_total
+
+                batch.bottles_remaining -= qty
+                if batch.bottles_remaining == 0:
+                    batch.status = FragmanProductionBatch.STATUS_DEPLETED
+                batch.save(update_fields=['bottles_remaining', 'status'])
+
+                prod.stock_qty = max(0, int(prod.stock_qty) - qty)
+                prod.save(update_fields=['stock_qty', 'updated_at'])
+
+                line_records.append(FragmanSaleOrderItem(
+                    product=prod,
+                    preset=prod.preset or batch.preset,
+                    batch=batch,
+                    item_name=prod.name,
+                    item_uid=prod.uid,
+                    preset_name_snapshot=(prod.preset.name if prod.preset else batch.preset_name_snapshot),
+                    bottle_size_ml_snapshot=prod.bottle_size_ml,
+                    batch_number_snapshot=batch.batch_number,
+                    batch_made_at_snapshot=batch.made_at,
+                    unit_cost_price=batch.cost_per_bottle or prod.cost_price,
+                    unit_selling_price=unit_price,
+                    unit_mrp=prod.mrp or unit_price,
+                    quantity=qty,
+                    total_price=line_total,
+                    hsn_code_snapshot=prod.hsn_code or '3303',
+                    hsn_gst_rate_snapshot=prod.gst_rate,
+                ))
+
+            total_amount = max(Decimal('0.00'), subtotal - discount_amount - vip_discount_amount).quantize(Decimal('0.01'))
+
+            cfg = FragmanStoreConfig.get_active_config()
+            if cfg.enable_gst:
+                gst_rate = Decimal(cfg.gst_rate or 18)
+                tax_amount = (total_amount * gst_rate / (Decimal('100') + gst_rate)).quantize(Decimal('0.01'))
+            else:
+                tax_amount = Decimal('0.00')
+
+            if payment_method == 'partial':
+                amount_paid = Decimal(str(data.get('amount_paid') or '0')).quantize(Decimal('0.01'))
+                initial_method = (data.get('initial_payment_method') or 'cash').lower()
+                balance_due = max(Decimal('0.00'), total_amount - amount_paid)
+                order_status = FragmanSaleOrder.STATUS_COMPLETED if balance_due <= 0 else FragmanSaleOrder.STATUS_PARTIAL
+            elif payment_method == 'split':
+                amount_paid = (split_cash + split_upi).quantize(Decimal('0.01'))
+                initial_method = 'split'
+                balance_due = max(Decimal('0.00'), total_amount - amount_paid)
+                order_status = FragmanSaleOrder.STATUS_COMPLETED if balance_due <= 0 else FragmanSaleOrder.STATUS_PARTIAL
+            else:
+                amount_paid = total_amount
+                initial_method = payment_method
+                balance_due = Decimal('0.00')
+                order_status = FragmanSaleOrder.STATUS_COMPLETED
+
+            if payment_method == 'vip_card' and customer:
+                if Decimal(customer.vip_balance or 0) < total_amount:
+                    raise ValidationError({"detail": "Insufficient VIP card balance."})
+                customer.vip_balance = (Decimal(customer.vip_balance) - total_amount).quantize(Decimal('0.01'))
+                customer.save(update_fields=['vip_balance', 'updated_at'])
+                FragmanVIPCardTransaction.objects.create(
+                    customer=customer,
+                    transaction_type='purchase',
+                    amount=total_amount,
+                    payment_method='vip_card',
+                    balance_after=customer.vip_balance,
+                    reference=invoice_number,
+                    staff_name=staff_name,
+                )
+
+            cash_received = Decimal(str(data.get('cash_received') or amount_paid or '0'))
+            change_returned = max(Decimal('0.00'), cash_received - total_amount) if payment_method == 'cash' else Decimal('0.00')
+
+            order = FragmanSaleOrder.objects.create(
+                invoice_number=invoice_number,
+                cashier_staff_id=staff_id,
+                cashier_name=staff_name,
+                customer=customer,
+                customer_phone=customer_phone,
+                customer_name=customer_name,
+                customer_email=customer_email,
+                customer_gst_number=customer_gst,
+                subtotal=subtotal,
+                tax_amount=tax_amount,
+                discount_amount=discount_amount,
+                vip_card_uid=vip_card_uid,
+                vip_discount_amount=vip_discount_amount,
+                split_cash_amount=split_cash,
+                split_upi_amount=split_upi,
+                total_amount=total_amount,
+                payment_method=payment_method,
+                amount_paid=amount_paid,
+                balance_due=balance_due,
+                initial_payment_method=initial_method,
+                is_fully_paid=(balance_due <= 0),
+                change_returned=change_returned,
+                status=order_status,
+                register_shift=active_shift,
+                notes=notes,
+            )
+
+            for lr in line_records:
+                lr.sale_order = order
+                lr.save()
+
+            if amount_paid > 0:
+                if payment_method == 'split':
+                    if split_cash > 0:
+                        FragmanOrderPaymentTransaction.objects.create(
+                            order=order, amount=split_cash, payment_method='cash',
+                            collected_by_staff_id=staff_id, collected_by_name=staff_name,
+                        )
+                    if split_upi > 0:
+                        FragmanOrderPaymentTransaction.objects.create(
+                            order=order, amount=split_upi, payment_method='upi',
+                            collected_by_staff_id=staff_id, collected_by_name=staff_name,
+                        )
+                else:
+                    FragmanOrderPaymentTransaction.objects.create(
+                        order=order, amount=amount_paid, payment_method=initial_method or payment_method,
+                        collected_by_staff_id=staff_id, collected_by_name=staff_name,
+                    )
+
+        return Response(FragmanSaleOrderSerializer(order).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='record-payment')
+    def record_payment(self, request, pk=None):
+        staff_id, staff_name = _staff_meta(request)
+        amt = Decimal(str(request.data.get('amount') or '0')).quantize(Decimal('0.01'))
+        if amt <= 0:
+            raise ValidationError({"amount": "Payment amount must be greater than 0."})
+        pm = (request.data.get('payment_method') or 'cash').lower()
+        notes = (request.data.get('notes') or '').strip()
+
+        with transaction.atomic():
+            order = FragmanSaleOrder.objects.select_for_update().get(pk=pk)
+            if amt > Decimal(order.balance_due):
+                raise ValidationError({"amount": f"Amount exceeds remaining due ₹{order.balance_due}."})
+            order.amount_paid = (Decimal(order.amount_paid) + amt).quantize(Decimal('0.01'))
+            order.balance_due = max(Decimal('0.00'), Decimal(order.total_amount) - order.amount_paid)
+            order.is_fully_paid = order.balance_due <= 0
+            if order.is_fully_paid and order.status == FragmanSaleOrder.STATUS_PARTIAL:
+                order.status = FragmanSaleOrder.STATUS_COMPLETED
+            order.save(update_fields=['amount_paid', 'balance_due', 'is_fully_paid', 'status', 'updated_at'])
+
+            FragmanOrderPaymentTransaction.objects.create(
+                order=order,
+                amount=amt,
+                payment_method=pm,
+                collected_by_staff_id=staff_id,
+                collected_by_name=staff_name,
+                notes=notes or 'Due settlement',
+            )
+        return Response(FragmanSaleOrderSerializer(order).data)
+
+    @action(detail=False, methods=['post'], url_path='process-return')
+    def process_return(self, request):
+        """Processes bottle returns (restoring exact Batch ID remaining count & Product stock)."""
+        staff_id, staff_name = _staff_meta(request)
+        orig_invoice = (request.data.get('original_invoice_number') or '').strip()
+        return_items = request.data.get('return_items', [])
+        refund_method = (request.data.get('refund_method') or 'cash').lower()
+        notes = (request.data.get('notes') or '').strip()
+
+        if not return_items:
+            raise ValidationError({"return_items": "Select at least one item to return."})
+
+        with transaction.atomic():
+            orig_order = FragmanSaleOrder.objects.select_for_update().prefetch_related('items').filter(invoice_number__iexact=orig_invoice).first()
+            if not orig_order:
+                raise ValidationError({"detail": f"Original invoice '{orig_invoice}' not found."})
+
+            today_str = timezone.localtime().strftime('%Y%m%d')
+            seq = FragmanSequence.get_next_val(f'seq_FRG_RET_{today_str}')
+            ret_invoice = f"FRG-RET-{today_str}-{seq:04d}"
+
+            orig_items_map = {it.id: it for it in orig_order.items.all()}
+            total_refund = Decimal('0.00')
+            created_lines = []
+
+            for r in return_items:
+                oi = orig_items_map.get(int(r['order_item_id']))
+                qty = int(r.get('quantity', 1))
+                if not oi or qty <= 0 or (oi.returned_quantity + qty) > oi.quantity:
+                    raise ValidationError({"detail": "Invalid return item quantity."})
+
+                oi.returned_quantity += qty
+                oi.save(update_fields=['returned_quantity'])
+
+                if oi.batch_id:
+                    batch = FragmanProductionBatch.objects.select_for_update().get(id=oi.batch_id)
+                    batch.bottles_remaining += qty
+                    if batch.status == FragmanProductionBatch.STATUS_DEPLETED:
+                        batch.status = FragmanProductionBatch.STATUS_ACTIVE
+                    batch.save(update_fields=['bottles_remaining', 'status'])
+                if oi.product_id:
+                    prod = FragmanProduct.objects.select_for_update().get(id=oi.product_id)
+                    prod.stock_qty += qty
+                    prod.save(update_fields=['stock_qty', 'updated_at'])
+
+                line_amt = (Decimal(oi.unit_selling_price) * Decimal(qty)).quantize(Decimal('0.01'))
+                total_refund += line_amt
+                created_lines.append(FragmanSaleOrderItem(
+                    product=oi.product,
+                    preset=oi.preset,
+                    batch=oi.batch,
+                    item_name=oi.item_name,
+                    item_uid=oi.item_uid,
+                    preset_name_snapshot=oi.preset_name_snapshot,
+                    bottle_size_ml_snapshot=oi.bottle_size_ml_snapshot,
+                    batch_number_snapshot=oi.batch_number_snapshot,
+                    batch_made_at_snapshot=oi.batch_made_at_snapshot,
+                    unit_cost_price=oi.unit_cost_price,
+                    unit_selling_price=oi.unit_selling_price,
+                    unit_mrp=oi.unit_mrp,
+                    quantity=qty,
+                    is_return=True,
+                    original_order_item_id=oi.id,
+                    total_price=line_amt,
+                ))
+
+            ret_order = FragmanSaleOrder.objects.create(
+                invoice_number=ret_invoice,
+                cashier_staff_id=staff_id,
+                cashier_name=staff_name,
+                customer=orig_order.customer,
+                customer_phone=orig_order.customer_phone,
+                customer_name=orig_order.customer_name,
+                subtotal=total_refund,
+                total_amount=total_refund,
+                return_total_amount=total_refund,
+                payment_method=refund_method,
+                amount_paid=total_refund,
+                balance_due=Decimal('0.00'),
+                is_fully_paid=True,
+                status=FragmanSaleOrder.STATUS_REFUNDED,
+                return_reference=orig_order.invoice_number,
+                notes=notes or f"Return against {orig_order.invoice_number}",
+            )
+            for cl in created_lines:
+                cl.sale_order = ret_order
+                cl.save()
+
+        return Response(FragmanSaleOrderSerializer(ret_order).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='send-whatsapp')
+    def send_whatsapp(self, request, pk=None):
+        order = self.get_object()
+        pdf_file = request.FILES.get('pdf')
+        pdf_bytes = pdf_file.read() if pdf_file else None
+        ok, data, msg = send_fragman_whatsapp_receipt(order, pdf_bytes=pdf_bytes)
+        if not ok:
+            return Response({'detail': msg, 'meta': data}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'success': True, 'message': msg, 'meta': data})
+
+    @action(detail=False, methods=['get'], url_path='ledger-summary')
+    def ledger_summary(self, request):
+        qs = self.get_queryset().filter(is_superseded=False).exclude(status='cancelled')
+        gross = qs.exclude(status='refunded').aggregate(t=Sum('total_amount'))['t'] or Decimal('0.00')
+        due = qs.aggregate(t=Sum('balance_due'))['t'] or Decimal('0.00')
+        return Response({
+            'count': qs.count(),
+            'gross_sales': float(gross),
+            'total_due': float(due),
+        })
+
+
+class FragmanCounterPayoutViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanCounterPayoutSerializer
+
+    def get_queryset(self):
+        qs = FragmanCounterPayout.objects.all()
+        shift_id = self.request.query_params.get('register_shift')
+        if shift_id:
+            qs = qs.filter(register_shift_id=shift_id)
+        return qs
+
+    def perform_create(self, serializer):
+        staff_id, staff_name = _staff_meta(self.request)
+        active_shift = FragmanDailyRegisterShift.objects.filter(status=FragmanDailyRegisterShift.STATUS_OPEN).order_by('-opened_at').first()
+        serializer.save(
+            paid_by_staff_id=staff_id,
+            paid_by_name=self.request.data.get('paid_by_name') or staff_name,
+            register_shift=active_shift,
+        )
+
+
+class FragmanDailyRegisterShiftViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanDailyRegisterShiftSerializer
+    queryset = FragmanDailyRegisterShift.objects.all()
+
+    @action(detail=False, methods=['get'])
+    def current(self, request):
+        shift = FragmanDailyRegisterShift.objects.filter(status=FragmanDailyRegisterShift.STATUS_OPEN).order_by('-opened_at').first()
+        if not shift:
+            return Response({'active': False, 'shift': None})
+        # Live totals for open shift
+        cash_sales = Decimal('0.00')
+        for o in shift.orders.filter(is_superseded=False).exclude(status__in=['cancelled', 'refunded']):
+            if o.payment_method == 'cash':
+                cash_sales += Decimal(o.amount_paid or o.total_amount or 0)
+            elif o.payment_method == 'split':
+                cash_sales += Decimal(o.split_cash_amount or 0)
+            elif o.payment_method == 'partial' and o.initial_payment_method == 'cash':
+                cash_sales += Decimal(o.amount_paid or 0)
+        cash_payouts = shift.payouts.filter(payment_method='cash').aggregate(t=Sum('amount'))['t'] or Decimal('0.00')
+        shift.cash_sales_amount = cash_sales
+        shift.cash_payouts_amount = cash_payouts
+        shift.expected_cash = (Decimal(shift.opening_cash) + cash_sales - cash_payouts).quantize(Decimal('0.01'))
+        data = FragmanDailyRegisterShiftSerializer(shift).data
+        return Response({'active': True, 'shift': data})
+
+    @action(detail=False, methods=['post'], url_path='open')
+    def open_shift(self, request):
+        staff_id, staff_name = _staff_meta(request)
+        if FragmanDailyRegisterShift.objects.filter(status=FragmanDailyRegisterShift.STATUS_OPEN).exists():
+            raise ValidationError({"detail": "A Fragman register shift is already open."})
+        opening_cash = Decimal(str(request.data.get('opening_cash') or '0')).quantize(Decimal('0.01'))
+        shift = FragmanDailyRegisterShift.objects.create(
+            cashier_staff_id=staff_id,
+            cashier_name=request.data.get('cashier_name') or staff_name,
+            opening_cash=opening_cash,
+            opening_notes=request.data.get('opening_notes') or '',
+            expected_cash=opening_cash,
+        )
+        return Response(FragmanDailyRegisterShiftSerializer(shift).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=['post'], url_path='close')
+    def close_shift(self, request):
+        staff_id, staff_name = _staff_meta(request)
+        with transaction.atomic():
+            shift = FragmanDailyRegisterShift.objects.select_for_update().filter(status=FragmanDailyRegisterShift.STATUS_OPEN).order_by('-opened_at').first()
+            if not shift:
+                raise ValidationError({"detail": "No open Fragman register shift found."})
+            counted = Decimal(str(request.data.get('closing_cash_counted') or '0')).quantize(Decimal('0.01'))
+
+            cash_sales = Decimal('0.00')
+            for o in shift.orders.filter(is_superseded=False).exclude(status__in=['cancelled', 'refunded']):
+                if o.payment_method == 'cash':
+                    cash_sales += Decimal(o.amount_paid or o.total_amount or 0)
+                elif o.payment_method == 'split':
+                    cash_sales += Decimal(o.split_cash_amount or 0)
+                elif o.payment_method == 'partial' and o.initial_payment_method == 'cash':
+                    cash_sales += Decimal(o.amount_paid or 0)
+            cash_payouts = shift.payouts.filter(payment_method='cash').aggregate(t=Sum('amount'))['t'] or Decimal('0.00')
+            expected = (Decimal(shift.opening_cash) + cash_sales - cash_payouts).quantize(Decimal('0.01'))
+
+            shift.cash_sales_amount = cash_sales
+            shift.cash_payouts_amount = cash_payouts
+            shift.expected_cash = expected
+            shift.closing_cash_counted = counted
+            shift.cash_difference = (counted - expected).quantize(Decimal('0.01'))
+            shift.closing_notes = request.data.get('closing_notes') or ''
+            shift.closed_by_staff_id = staff_id
+            shift.closed_by_name = staff_name
+            shift.closed_at = timezone.now()
+            shift.status = FragmanDailyRegisterShift.STATUS_CLOSED
+            shift.save()
+        return Response(FragmanDailyRegisterShiftSerializer(shift).data)
+
+    @action(detail=True, methods=['post'])
+    def settle(self, request, pk=None):
+        _, staff_name = _staff_meta(request)
+        shift = self.get_object()
+        shift.is_discrepancy_settled = True
+        shift.settled_at = timezone.now()
+        shift.settled_by_name = staff_name
+        shift.settlement_action = request.data.get('settlement_action', 'reconciled')
+        shift.settlement_notes = request.data.get('settlement_notes', '')
+        shift.save()
+        return Response(FragmanDailyRegisterShiftSerializer(shift).data)
+
+
+class FragmanOperatingExpenseViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanOperatingExpenseSerializer
+
+    def get_queryset(self):
+        qs = FragmanOperatingExpense.objects.all()
+        start_date = self.request.query_params.get('start_date')
+        end_date = self.request.query_params.get('end_date')
+        if start_date:
+            qs = qs.filter(expense_date__gte=start_date[:10])
+        if end_date:
+            qs = qs.filter(expense_date__lte=end_date[:10])
+        return qs
+
+    def perform_create(self, serializer):
+        staff_id, staff_name = _staff_meta(self.request)
+        serializer.save(recorded_by_staff_id=staff_id, recorded_by_name=staff_name)
+
+
+class FragmanOwnerExpenseRecordViewSet(viewsets.ModelViewSet):
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanOwnerExpenseRecordSerializer
+    queryset = FragmanOwnerExpenseRecord.objects.prefetch_related('attachments').all()
+
+    def perform_create(self, serializer):
+        _, staff_name = _staff_meta(self.request)
+        instance = serializer.save(recorded_by_name=staff_name)
+        for f in self.request.FILES.getlist('attachments'):
+            FragmanExpenseAttachment.objects.create(owner_expense=instance, file=f, file_name=f.name)
+
+    @action(detail=True, methods=['post'], url_path='mark-paid')
+    def mark_paid(self, request, pk=None):
+        rec = self.get_object()
+        rec.payment_status = 'paid'
+        rec.paid_at = timezone.now()
+        rec.save(update_fields=['payment_status', 'paid_at', 'updated_at'])
+        return Response(FragmanOwnerExpenseRecordSerializer(rec).data)
+
+
+class FragmanFinancialAnalysisView(APIView):
+    permission_classes = [HasFragmanAccess]
+
+    def get(self, request):
+        year = request.query_params.get('year')
+        month = request.query_params.get('month')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+        is_all_time = request.query_params.get('all_time', 'false').lower() == 'true'
+        data = compute_fragman_financial_analysis(
+            year=year,
+            month=month,
+            start_date=start_date,
+            end_date=end_date,
+            is_all_time=is_all_time,
+        )
+        return Response(data)
+
+
+class FragmanProductAnalyticsView(APIView):
+    permission_classes = [HasFragmanAccess]
+
+    def get(self, request):
+        product_id = request.query_params.get('product_id')
+        preset_id = request.query_params.get('preset_id')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+        is_all_time = request.query_params.get('all_time', 'false').lower() == 'true'
+        data = compute_fragman_product_analytics(
+            product_id=product_id,
+            preset_id=preset_id,
+            start_date=start_date,
+            end_date=end_date,
+            is_all_time=is_all_time,
+        )
+        return Response(data)

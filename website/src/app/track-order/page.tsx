@@ -5,22 +5,12 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
-  Search,
-  QrCode,
-  Phone,
-  MessageCircle,
-  Clock,
-  MapPin,
   Check,
-  Zap,
   ShoppingBag,
   Download,
   AlertCircle,
   Store,
-  Lock,
   ChevronRight,
-  ShieldCheck,
-  CheckCircle2,
 } from "lucide-react";
 import { useStorefront } from "@/context/StorefrontContext";
 import { formatPrice } from "@/lib/format";
@@ -29,7 +19,21 @@ import { WondersaleLogo } from "@/components/ui/WondersaleLogo";
 
 interface TrackedOrder {
   orderNumber: string;
+  trackingId?: string;
   status: string;
+  customerStatusLabel?: string;
+  customerStatusMessage?: string;
+  isApproved?: boolean;
+  awbNumber?: string | null;
+  courierName?: string | null;
+  etd?: string | null;
+  trackingEvents?: Array<{
+    status_code: string;
+    status_label: string;
+    location: string;
+    remarks: string;
+    event_time: string | null;
+  }>;
   paymentMethod: string;
   paymentStatus: string;
   itemTotalPaise: number;
@@ -108,7 +112,6 @@ function TrackOrderContent() {
     location.isExpressAvailable;
 
   const displayOrderNumber = activeOrder?.orderNumber || orderInput || "WS-20261016-6870";
-  const deliveryOtp = displayOrderNumber.replace(/\D/g, "").slice(-4) || "4921";
 
   // Fallback demo items if order not in local dev DB
   const items =
@@ -175,13 +178,17 @@ function TrackOrderContent() {
           <div className="inline-flex items-center gap-1.5 bg-[#EFE0BC] text-emerald-800 px-2.5 py-0.5 rounded-full text-[11px] font-bold border border-emerald-700/30">
             <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse"></span>
             <span>
-              {activeOrder?.status
-                ? `Status: ${activeOrder.status.replace(/_/g, " ")}`
-                : "Live Status: Out for Delivery"}
+              {activeOrder?.customerStatusLabel
+                ? `Status: ${activeOrder.customerStatusLabel}`
+                : activeOrder?.status
+                  ? `Status: ${activeOrder.status.replace(/_/g, " ")}`
+                  : "Status: Processing"}
             </span>
           </div>
           <span className="text-[10px] font-medium text-[#680114]/75">
-            Fulfillment Hub Dispatch
+            {activeOrder?.isApproved && activeOrder?.courierName
+              ? activeOrder.courierName
+              : "Store Processing"}
           </span>
         </div>
       </header>
@@ -232,6 +239,43 @@ function TrackOrderContent() {
             </p>
           )}
         </section>
+
+        {/* Live Tracking Status & Timeline */}
+        {activeOrder && (
+          <section className="bg-[#EFE0BC] rounded-2xl p-3.5 shadow-xs border-2 border-[#680114]">
+            <div className="flex items-center justify-between pb-2 mb-2.5 border-b border-[#680114]/20">
+              <span className="text-xs font-bold text-[#680114] uppercase tracking-wider">
+                Delivery Progress
+              </span>
+              <span className="text-[11px] font-bold text-[#680114] bg-[#F6E9C8] px-2 py-0.5 rounded border border-[#680114]/30">
+                {activeOrder.customerStatusLabel || "Processing"}
+              </span>
+            </div>
+            <p className="text-xs font-medium text-[#680114] mb-2.5">
+              {activeOrder.customerStatusMessage ||
+                "Your order is being processed by our store team before dispatch."}
+            </p>
+            {activeOrder.isApproved && activeOrder.awbNumber && (
+              <div className="mb-2.5 p-2 rounded-lg bg-[#F6E9C8] border border-[#680114]/30 text-[11px] flex justify-between">
+                <span>
+                  Courier: <strong>{activeOrder.courierName || "Courier"}</strong>
+                </span>
+                <span className="font-mono font-bold">AWB: {activeOrder.awbNumber}</span>
+              </div>
+            )}
+            <div className="space-y-2">
+              {(activeOrder.trackingEvents || []).map((ev, i) => (
+                <div key={i} className="flex items-start gap-2 text-[11px] text-[#680114]">
+                  <span className="w-2 h-2 rounded-full bg-[#680114] mt-1.5 shrink-0" />
+                  <div>
+                    <div className="font-bold">{ev.status_label}</div>
+                    {ev.remarks && <div className="text-[#680114]/80">{ev.remarks}</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* Item Summary Card */}
         <section className="bg-[#EFE0BC] rounded-2xl p-3.5 shadow-xs border-2 border-[#680114]">

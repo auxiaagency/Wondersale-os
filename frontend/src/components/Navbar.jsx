@@ -119,30 +119,59 @@ export default function Navbar({
             }}
             title="Return to Main Menu"
           >
-            <img
-              src="/assets/logo.svg"
-              alt="Wondersale Logo"
-              className="app-navbar-logo"
-              style={{
-                height: '44px',
-                width: 'auto',
-                objectFit: 'contain',
-                display: 'block',
-              }}
-            />
-            <span
-              className="app-navbar-title"
-              style={{
-                fontSize: '1.75rem',
-                fontWeight: 800,
-                letterSpacing: '-0.03em',
-                lineHeight: 1,
-                color: 'var(--text-primary)',
-                textTransform: 'uppercase',
-              }}
-            >
-              Wondersale
-            </span>
+            {activeView === 'fragman' ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <img
+                  src="/assets/fragman-mark.png"
+                  alt="Fragman Mark"
+                  className="app-navbar-logo fragman-logo-adaptive"
+                  style={{
+                    height: '32px',
+                    width: 'auto',
+                    objectFit: 'contain',
+                    display: 'block',
+                  }}
+                />
+                <img
+                  src="/assets/fragman-wordmark.png"
+                  alt="FRAGMAN"
+                  className="fragman-logo-adaptive"
+                  style={{
+                    height: '24px',
+                    width: 'auto',
+                    objectFit: 'contain',
+                    display: 'block',
+                  }}
+                />
+              </div>
+            ) : (
+              <>
+                <img
+                  src="/assets/logo.svg"
+                  alt="Wondersale Logo"
+                  className="app-navbar-logo"
+                  style={{
+                    height: '44px',
+                    width: 'auto',
+                    objectFit: 'contain',
+                    display: 'block',
+                  }}
+                />
+                <span
+                  className="app-navbar-title"
+                  style={{
+                    fontSize: '1.75rem',
+                    fontWeight: 800,
+                    letterSpacing: '-0.03em',
+                    lineHeight: 1,
+                    color: 'var(--text-primary)',
+                    textTransform: 'uppercase',
+                  }}
+                >
+                  Wondersale
+                </span>
+              </>
+            )}
           </div>
 
           {/* Active Service Breadcrumb with modern angled two-line chevron */}
@@ -177,6 +206,7 @@ export default function Navbar({
                   const raw = activeView.replace('denied_', '');
                   if (raw === 'accounting') return 'ACCOUNTS AND FINANCE';
                   if (raw === 'employee_management') return 'EMPLOYEE MANAGEMENT';
+                  if (raw === 'fragman') return 'FRAGMAN PERFUMES';
                   return raw.replace(/_/g, ' ');
                 })()}
               </span>

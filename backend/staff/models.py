@@ -13,8 +13,10 @@ ALL_MODULE_KEYS = [
     'accounting',
     'stakeholders',
     'customers',
+    'website',
     'settings',
     'suppliers',
+    'fragman',
 ]
 
 

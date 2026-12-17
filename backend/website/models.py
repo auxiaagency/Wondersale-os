@@ -237,6 +237,14 @@ class WebsiteOrder(models.Model):
     order_number = models.CharField(max_length=32, unique=True, db_index=True)
     tracking_id = models.CharField(max_length=32, unique=True, db_index=True)
     customer = models.ForeignKey(Customer, on_delete=models.CASCADE, related_name='orders')
+    store = models.ForeignKey(
+        'inventory.Store',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='website_orders',
+        help_text="Fulfillment store branch handling this online order.",
+    )
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='PENDING', db_index=True)
     total_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
     shipping_fee = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
@@ -248,6 +256,14 @@ class WebsiteOrder(models.Model):
     payment_status = models.CharField(max_length=30, choices=PAYMENT_STATUS_CHOICES, default='PENDING')
     payment_id = models.CharField(max_length=100, blank=True, default="")
     notes = models.TextField(blank=True, default="")
+    stock_deducted = models.BooleanField(
+        default=False,
+        help_text="True once inventory stock has been deducted via StockMovement for this order.",
+    )
+    stock_restored = models.BooleanField(
+        default=False,
+        help_text="True if previously deducted stock was restored on rejection, cancellation, or RTO.",
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -259,6 +275,47 @@ class WebsiteOrder(models.Model):
 
     def __str__(self):
         return f"Order #{self.order_number} - {self.customer.mobile} ({self.status})"
+
+    def get_customer_tracking_state(self) -> dict:
+        """
+        Returns the strictly masked customer-facing status.
+        Until an employee approves AND books the shipment, the customer always sees 'PROCESSING'.
+        """
+        if self.status == 'CANCELLED':
+            return {
+                'customer_status': 'CANCELLED',
+                'customer_status_label': 'Cancelled',
+                'customer_status_message': 'This order has been cancelled.',
+                'awb_number': None,
+                'courier_name': None,
+                'etd': None,
+                'is_approved': False,
+            }
+
+        shipment = getattr(self, 'delivery_shipment', None)
+        if shipment is not None:
+            return shipment.get_customer_visible_state()
+
+        if self.status in ('PENDING', 'PROCESSING'):
+            return {
+                'customer_status': 'PROCESSING',
+                'customer_status_label': 'Processing',
+                'customer_status_message': 'Your order is being processed by our store team before dispatch.',
+                'awb_number': None,
+                'courier_name': None,
+                'etd': None,
+                'is_approved': False,
+            }
+
+        return {
+            'customer_status': self.status,
+            'customer_status_label': self.get_status_display(),
+            'customer_status_message': f'Order status: {self.get_status_display()}.',
+            'awb_number': None,
+            'courier_name': None,
+            'etd': None,
+            'is_approved': True,
+        }
 
 
 class WebsiteOrderItem(models.Model):
