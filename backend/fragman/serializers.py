@@ -20,6 +20,7 @@ from .models import (
     FragmanOperatingExpense,
     FragmanOwnerExpenseRecord,
     FragmanExpenseAttachment,
+    FragmanAuditLog,
 )
 
 
@@ -196,9 +197,17 @@ class FragmanProductionBatchSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
 
+class FragmanVIPCardTransactionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FragmanVIPCardTransaction
+        fields = '__all__'
+
+
 class FragmanCustomerSerializer(serializers.ModelSerializer):
     order_count = serializers.SerializerMethodField()
     total_spent = serializers.SerializerMethodField()
+    balance_due = serializers.SerializerMethodField()
+    last_order_at = serializers.SerializerMethodField()
 
     class Meta:
         model = FragmanCustomer
@@ -213,6 +222,17 @@ class FragmanCustomerSerializer(serializers.ModelSerializer):
             Decimal('0.00'),
         )
         return str(total.quantize(Decimal('0.01')))
+
+    def get_balance_due(self, obj):
+        total = sum(
+            (o.balance_due for o in obj.sale_orders.filter(is_superseded=False).exclude(status='cancelled')),
+            Decimal('0.00'),
+        )
+        return str(total.quantize(Decimal('0.01')))
+
+    def get_last_order_at(self, obj):
+        latest = obj.sale_orders.filter(is_superseded=False).exclude(status='cancelled').order_by('-created_at').first()
+        return latest.created_at.isoformat() if latest else None
 
 
 class FragmanSaleOrderItemSerializer(serializers.ModelSerializer):
@@ -305,6 +325,12 @@ class FragmanExpenseAttachmentSerializer(serializers.ModelSerializer):
     class Meta:
         model = FragmanExpenseAttachment
         fields = ['id', 'file', 'file_name', 'created_at']
+
+
+class FragmanAuditLogSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FragmanAuditLog
+        fields = '__all__'
 
 
 class FragmanOwnerExpenseRecordSerializer(serializers.ModelSerializer):

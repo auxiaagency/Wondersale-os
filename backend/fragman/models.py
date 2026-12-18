@@ -792,3 +792,27 @@ class FragmanExpenseAttachment(models.Model):
     file = models.FileField(upload_to='fragman_expense_attachments/')
     file_name = models.CharField(max_length=255, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class FragmanAuditLog(models.Model):
+    """Unified chronological audit log for all Fragman inventory, sales, customer, finance & settings changes."""
+    module = models.CharField(max_length=40, db_index=True)
+    action = models.CharField(max_length=40, db_index=True)
+    entity_type = models.CharField(max_length=80, blank=True, default='')
+    entity_id = models.CharField(max_length=64, blank=True, default='')
+    entity_ref = models.CharField(max_length=120, blank=True, default='', db_index=True)
+    summary = models.CharField(max_length=500, blank=True, default='')
+    before_data = models.JSONField(default=dict, blank=True)
+    after_data = models.JSONField(default=dict, blank=True)
+    reason = models.TextField(blank=True, default='')
+    performed_by_staff_id = models.CharField(max_length=64, blank=True, default='')
+    performed_by_name = models.CharField(max_length=255, blank=True, default='System')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+        verbose_name = 'Fragman Audit Log'
+        verbose_name_plural = 'Fragman Audit Logs'
+
+    def __str__(self):
+        return f"[{self.module}:{self.action}] {self.entity_ref} by {self.performed_by_name}"

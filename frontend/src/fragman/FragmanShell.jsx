@@ -8,6 +8,8 @@ import {
   BarChart3,
   Settings,
   RefreshCw,
+  Users,
+  ShieldCheck,
 } from 'lucide-react';
 import { fetchFragmanStoreConfig } from './api/fragmanApi';
 import { syncFragmanTermsCache } from './utils/fragmanReceiptTerms';
@@ -19,17 +21,30 @@ const FragmanRawMaterialsView = lazyWithRetry(() => import('./views/FragmanRawMa
 const FragmanPresetsView = lazyWithRetry(() => import('./views/FragmanPresetsView'));
 const FragmanAccountsView = lazyWithRetry(() => import('./accounts/FragmanAccountsView'));
 const FragmanSettingsView = lazyWithRetry(() => import('./views/FragmanSettingsView'));
+const FragmanCustomersView = lazyWithRetry(() => import('./views/FragmanCustomersView'));
+const FragmanAuditLogView = lazyWithRetry(() => import('./views/FragmanAuditLogView'));
 
 const FRAGMAN_TABS = [
   { id: 'overview', label: 'Sales & Inventory', icon: Layers },
   { id: 'pos', label: 'Fragman POS', icon: Receipt },
   { id: 'raw_materials', label: 'Raw Materials', icon: Droplets },
   { id: 'presets', label: 'Perfume Presets & Batches', icon: FlaskConical },
+  { id: 'customers', label: 'Customers', icon: Users },
   { id: 'accounts', label: 'Accounts & Finance', icon: BarChart3 },
+  { id: 'audit_log', label: 'Audit Log', icon: ShieldCheck, adminOnly: true },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
 export default function FragmanShell({ currentUser, onBackToLauncher }) {
+  const roleName = (currentUser?.role_details?.name || '').toLowerCase();
+  const isAdminOrOwner = Boolean(
+    currentUser?.is_owner ||
+    currentUser?.role_details?.is_owner ||
+    currentUser?.role_details?.is_admin ||
+    roleName.includes('owner') ||
+    roleName.includes('admin')
+  );
+  const visibleTabs = FRAGMAN_TABS.filter((t) => !t.adminOnly || isAdminOrOwner);
   const [activeTab, setActiveTab] = useState('overview');
   const [storeConfig, setStoreConfig] = useState(null);
   const [loadingConfig, setLoadingConfig] = useState(true);
@@ -116,7 +131,7 @@ export default function FragmanShell({ currentUser, onBackToLauncher }) {
 
         {/* Sub-navigation Tabs */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          {FRAGMAN_TABS.map((tab) => {
+          {visibleTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
             return (
@@ -192,6 +207,17 @@ export default function FragmanShell({ currentUser, onBackToLauncher }) {
             refreshTick={refreshTick}
             onUpdated={triggerRefresh}
           />
+        )}
+        {activeTab === 'customers' && (
+          <FragmanCustomersView
+            currentUser={currentUser}
+            storeConfig={storeConfig}
+            refreshTick={refreshTick}
+            onUpdated={triggerRefresh}
+          />
+        )}
+        {activeTab === 'audit_log' && isAdminOrOwner && (
+          <FragmanAuditLogView refreshTick={refreshTick} />
         )}
         {activeTab === 'accounts' && (
           <FragmanAccountsView

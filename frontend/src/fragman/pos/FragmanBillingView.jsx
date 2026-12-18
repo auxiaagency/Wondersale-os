@@ -19,6 +19,7 @@ import {
   X,
   User,
   Layers,
+  History,
 } from 'lucide-react';
 import {
   fetchFragmanPresets,
@@ -36,12 +37,14 @@ import {
 } from '../api/fragmanApi';
 import FragmanBatchSelectionModal from './FragmanBatchSelectionModal';
 import FragmanReceiptModal from './FragmanReceiptModal';
+import FragmanPastBillsModal from './FragmanPastBillsModal';
 
 export default function FragmanBillingView({ currentUser, storeConfig, refreshTick, onSaleCompleted }) {
   const [presets, setPresets] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [cart, setCart] = useState([]);
   const [notification, setNotification] = useState(null);
+  const [showAllPastBills, setShowAllPastBills] = useState(false);
 
   // Batch + Bottle Size selection popup
   const [batchModalPreset, setBatchModalPreset] = useState(null);
@@ -399,7 +402,7 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
             />
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(195px, 1fr))', gap: '12px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '430px', overflowY: 'auto', paddingRight: '4px' }}>
             {presets.map((p) => {
               const availMl = Number(p.total_available_ml || 0);
               return (
@@ -409,8 +412,9 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
                   onClick={() => openBatchSelector(p)}
                   disabled={availMl <= 0}
                   style={{
+                    width: '100%',
                     textAlign: 'left',
-                    padding: '14px',
+                    padding: '12px 14px',
                     borderRadius: 'var(--radius-lg)',
                     border: '1px solid var(--border-subtle)',
                     background: 'var(--bg-surface)',
@@ -418,21 +422,22 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
                     opacity: availMl > 0 ? 1 : 0.5,
                     color: 'var(--text-primary)',
                     display: 'flex',
-                    flexDirection: 'column',
-                    gap: '6px',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: '0.7rem', fontFamily: 'monospace', color: 'var(--text-muted)' }}>{p.uid || p.code}</span>
-                    <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: availMl > 0 ? 'rgba(56,189,248,0.16)' : 'rgba(239,68,68,0.16)', color: availMl > 0 ? '#38BDF8' : '#F87171' }}>
-                      {availMl.toFixed(0)} ml
-                    </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
+                    <span style={{ fontSize: '0.72rem', fontFamily: 'monospace', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{p.uid || p.code}</span>
+                    <span style={{ fontWeight: 800, fontSize: '0.96rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.name}</span>
+                    <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#FB7185', whiteSpace: 'nowrap' }}>{p.concentration_label}</span>
                   </div>
-                  <div style={{ fontWeight: 800, fontSize: '1rem' }}>{p.name}</div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', paddingTop: '6px' }}>
-                    <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#FB7185' }}>{p.concentration_label}</span>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                    <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '3px', whiteSpace: 'nowrap' }}>
                       <Layers size={12} /> {p.active_batches_count || 0} batch
+                    </span>
+                    <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '999px', background: availMl > 0 ? 'rgba(56,189,248,0.16)' : 'rgba(239,68,68,0.16)', color: availMl > 0 ? '#38BDF8' : '#F87171', whiteSpace: 'nowrap' }}>
+                      {availMl.toFixed(0)} ml
                     </span>
                   </div>
                 </button>
@@ -591,7 +596,18 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
 
       {/* Recent POS Bills */}
       <div className="glass-panel" style={{ padding: '16px 18px', borderRadius: 'var(--radius-xl)' }}>
-        <h4 style={{ margin: '0 0 10px', fontWeight: 800 }}>Recent Fragman POS Bills</h4>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
+          <h4 style={{ margin: 0, fontWeight: 800 }}>Recent Fragman POS Bills</h4>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setShowAllPastBills(true)}
+            style={{ fontSize: '0.8rem', padding: '6px 12px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+          >
+            <History size={14} />
+            <span>View All Past Bills</span>
+          </button>
+        </div>
         <div style={{ display: 'flex', gap: '10px', overflowX: 'auto', paddingBottom: '4px' }}>
           {recentOrders.map((ord) => (
             <button
@@ -630,6 +646,18 @@ export default function FragmanBillingView({ currentUser, storeConfig, refreshTi
       )}
 
       {/* Fragman Thermal Receipt Modal */}
+      {showAllPastBills && (
+        <FragmanPastBillsModal
+          currentUser={currentUser}
+          storeConfig={storeConfig}
+          onClose={() => setShowAllPastBills(false)}
+          onUpdated={() => {
+            loadPosState();
+            onSaleCompleted?.();
+          }}
+        />
+      )}
+
       {completedOrder && (
         <FragmanReceiptModal
           order={completedOrder}

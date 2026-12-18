@@ -16,6 +16,7 @@ from .views import (
     FragmanOwnerExpenseRecordViewSet,
     FragmanFinancialAnalysisView,
     FragmanProductAnalyticsView,
+    FragmanAuditLogViewSet,
 )
 
 router = DefaultRouter()
@@ -30,6 +31,7 @@ router.register(r'counter-payouts', FragmanCounterPayoutViewSet, basename='fragm
 router.register(r'register-shifts', FragmanDailyRegisterShiftViewSet, basename='fragman-register-shift')
 router.register(r'operating-expenses', FragmanOperatingExpenseViewSet, basename='fragman-operating-expense')
 router.register(r'owner-expenses', FragmanOwnerExpenseRecordViewSet, basename='fragman-owner-expense')
+router.register(r'audit-logs', FragmanAuditLogViewSet, basename='fragman-audit-log')
 
 urlpatterns = [
     path('', include(router.urls)),

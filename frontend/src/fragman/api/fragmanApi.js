@@ -134,8 +134,19 @@ export const lookupFragmanCustomerByCard = (uid) =>
   apiRequest(`/customers/by-card/?uid=${encodeURIComponent(uid)}`);
 export const rechargeFragmanVipCard = (customerId, amount, paymentMethod = 'cash') =>
   jsonRequest(`/customers/${customerId}/recharge-vip/`, 'POST', { amount, payment_method: paymentMethod });
-export const fetchFragmanCustomers = (search = '') =>
-  apiRequest(`/customers/${search ? `?search=${encodeURIComponent(search)}` : ''}`);
+export const fetchFragmanCustomers = (params = {}) => {
+  const query = typeof params === 'string'
+    ? (params ? `?search=${encodeURIComponent(params)}` : '')
+    : (new URLSearchParams(params).toString() ? `?${new URLSearchParams(params).toString()}` : '');
+  return apiRequest(`/customers/${query}`);
+};
+export const fetchFragmanCustomerHistory = (customerId, params = {}) => {
+  const qs = new URLSearchParams(params).toString();
+  return apiRequest(`/customers/${customerId}/history/${qs ? `?${qs}` : ''}`);
+};
+export const createFragmanCustomer = (data) => jsonRequest('/customers/', 'POST', data);
+export const updateFragmanCustomer = (id, data) => jsonRequest(`/customers/${id}/`, 'PATCH', data);
+export const deleteFragmanCustomer = (id) => apiRequest(`/customers/${id}/`, { method: 'DELETE' });
 
 // POS & Sales
 export const fetchFragmanSales = (params = {}) => {
@@ -190,3 +201,9 @@ export const createFragmanOwnerExpense = (formData) =>
   apiRequest('/owner-expenses/', { method: 'POST', body: formData });
 export const markFragmanOwnerExpensePaid = (id) => jsonRequest(`/owner-expenses/${id}/mark-paid/`, 'POST', {});
 export const deleteFragmanOwnerExpense = (id) => apiRequest(`/owner-expenses/${id}/`, { method: 'DELETE' });
+
+// Unified Audit Logs (Admin/Owner Only)
+export const fetchFragmanAuditLogs = (params = {}) => {
+  const qs = new URLSearchParams(params).toString();
+  return apiRequest(`/audit-logs/${qs ? `?${qs}` : ''}`);
+};

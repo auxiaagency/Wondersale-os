@@ -1,4 +1,5 @@
 import io
+from datetime import datetime
 from decimal import Decimal
 from django.db import transaction
 from django.db.models import Q, Count, Sum, ProtectedError
@@ -30,6 +31,7 @@ from .models import (
     FragmanOperatingExpense,
     FragmanOwnerExpenseRecord,
     FragmanExpenseAttachment,
+    FragmanAuditLog,
 )
 from .serializers import (
     FragmanStoreConfigSerializer,
@@ -39,7 +41,9 @@ from .serializers import (
     FragmanProductSerializer,
     FragmanProductionBatchSerializer,
     FragmanCustomerSerializer,
+    FragmanVIPCardTransactionSerializer,
     FragmanSaleOrderSerializer,
+    FragmanAuditLogSerializer,
     FragmanCounterPayoutSerializer,
     FragmanDailyRegisterShiftSerializer,
     FragmanOperatingExpenseSerializer,
@@ -50,6 +54,7 @@ from .permissions import HasFragmanAccess, is_fragman_admin_or_owner, is_fragman
 from .services.production import produce_perfume_batch, reverse_production_batch
 from .services.analytics import compute_fragman_financial_analysis, compute_fragman_product_analytics
 from .whatsapp_service import send_fragman_whatsapp_receipt
+from .services.audit import record_fragman_audit
 
 
 def _staff_meta(request):
@@ -207,6 +212,16 @@ class FragmanRawMaterialViewSet(viewsets.ModelViewSet):
                 performed_by_name=staff_name,
                 notes='Initial stock on creation',
             )
+        record_fragman_audit(
+            self.request,
+            module='raw_material',
+            action='create',
+            entity_type='FragmanRawMaterial',
+            entity_id=rm.id,
+            entity_ref=rm.sku or rm.name,
+            summary=f"Added raw material {rm.name} ({rm.stock_qty} {rm.unit})",
+            after_data={'name': rm.name, 'material_type': rm.material_type, 'stock_qty': str(rm.stock_qty), 'cost_per_unit': str(rm.cost_per_unit)},
+        )
 
     @action(detail=True, methods=['post'])
     def restock(self, request, pk=None):
@@ -412,6 +427,7 @@ class FragmanProductionBatchViewSet(
     @action(detail=True, methods=['post'], url_path='toggle-location')
     def toggle_location(self, request, pk=None):
         batch = self.get_object()
+        prev_loc = batch.location
         requested = request.data.get('location')
         if requested in (FragmanProductionBatch.LOCATION_STORE, FragmanProductionBatch.LOCATION_STORAGE):
             batch.location = requested
@@ -422,6 +438,17 @@ class FragmanProductionBatchViewSet(
                 else FragmanProductionBatch.LOCATION_STORE
             )
         batch.save(update_fields=['location'])
+        record_fragman_audit(
+            request,
+            module='batch',
+            action='location_toggle',
+            entity_type='FragmanProductionBatch',
+            entity_id=batch.id,
+            entity_ref=batch.batch_number,
+            summary=f"Moved batch {batch.batch_number} from {prev_loc} to {batch.location}",
+            before_data={'location': prev_loc},
+            after_data={'location': batch.location},
+        )
         return Response(FragmanProductionBatchSerializer(batch).data)
 
     def destroy(self, request, *args, **kwargs):
@@ -431,6 +458,17 @@ class FragmanProductionBatchViewSet(
                 {"detail": "Only Admin or Owner accounts can delete production batches."},
                 status=status.HTTP_403_FORBIDDEN,
             )
+        batch = self.get_object()
+        record_fragman_audit(
+            request,
+            module='batch',
+            action='delete',
+            entity_type='FragmanProductionBatch',
+            entity_id=batch.id,
+            entity_ref=batch.batch_number,
+            summary=f"Deleted batch {batch.batch_number} ({batch.preset_name_snapshot})",
+            before_data={'batch_number': batch.batch_number, 'preset': batch.preset_name_snapshot, 'volume_remaining_ml': str(batch.volume_remaining_ml)},
+        )
         return super().destroy(request, *args, **kwargs)
 
     @action(detail=True, methods=['post'])
@@ -438,6 +476,16 @@ class FragmanProductionBatchViewSet(
         staff = getattr(request, 'staff_member', None)
         reason = (request.data.get('reason') or '').strip()
         batch = reverse_production_batch(pk, staff=staff, reason=reason)
+        record_fragman_audit(
+            request,
+            module='batch',
+            action='reverse',
+            entity_type='FragmanProductionBatch',
+            entity_id=batch.id,
+            entity_ref=batch.batch_number,
+            summary=f"Reversed batch {batch.batch_number} and restored raw materials",
+            reason=reason,
+        )
         return Response(FragmanProductionBatchSerializer(batch).data)
 
 
@@ -507,11 +555,115 @@ class FragmanCustomerViewSet(viewsets.ModelViewSet):
     serializer_class = FragmanCustomerSerializer
 
     def get_queryset(self):
-        qs = FragmanCustomer.objects.all()
+        qs = FragmanCustomer.objects.prefetch_related('sale_orders', 'vip_transactions').all()
         search = (self.request.query_params.get('search') or '').strip()
+        flt = (self.request.query_params.get('filter') or 'all').lower()
         if search:
             qs = qs.filter(Q(name__icontains=search) | Q(phone__icontains=search) | Q(vip_card_uid__icontains=search))
+        if flt == 'vip':
+            qs = qs.filter(Q(vip_card_uid__isnull=False) & ~Q(vip_card_uid='') | Q(vip_balance__gt=0))
+        elif flt == 'due':
+            qs = qs.filter(sale_orders__is_superseded=False, sale_orders__balance_due__gt=0).exclude(sale_orders__status='cancelled').distinct()
         return qs
+
+    def perform_create(self, serializer):
+        cust = serializer.save()
+        record_fragman_audit(
+            self.request,
+            module='customer',
+            action='create',
+            entity_type='FragmanCustomer',
+            entity_id=cust.id,
+            entity_ref=cust.phone,
+            summary=f"Added customer {cust.name or cust.phone}",
+            after_data={'name': cust.name, 'phone': cust.phone, 'vip_card_uid': cust.vip_card_uid},
+        )
+
+    def perform_update(self, serializer):
+        orig = self.get_object()
+        before = {'name': orig.name, 'phone': orig.phone, 'email': orig.email, 'gst_number': orig.gst_number, 'vip_card_uid': orig.vip_card_uid, 'notes': orig.notes}
+        cust = serializer.save()
+        after = {'name': cust.name, 'phone': cust.phone, 'email': cust.email, 'gst_number': cust.gst_number, 'vip_card_uid': cust.vip_card_uid, 'notes': cust.notes}
+        record_fragman_audit(
+            self.request,
+            module='customer',
+            action='update',
+            entity_type='FragmanCustomer',
+            entity_id=cust.id,
+            entity_ref=cust.phone,
+            summary=f"Updated customer {cust.name or cust.phone}",
+            before_data=before,
+            after_data=after,
+        )
+
+    def destroy(self, request, *args, **kwargs):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can delete customers."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        cust = self.get_object()
+        record_fragman_audit(
+            request,
+            module='customer',
+            action='delete',
+            entity_type='FragmanCustomer',
+            entity_id=cust.id,
+            entity_ref=cust.phone,
+            summary=f"Deleted customer {cust.name or cust.phone}",
+            before_data={'name': cust.name, 'phone': cust.phone, 'vip_balance': str(cust.vip_balance)},
+        )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=['get'], url_path='history')
+    def history(self, request, pk=None):
+        cust = self.get_object()
+        include_superseded = (request.query_params.get('include_superseded', 'false').lower() == 'true')
+        orders_qs = (
+            FragmanSaleOrder.objects
+            .filter(customer=cust)
+            .prefetch_related('items', 'payments', 'edit_logs')
+            .order_by('-created_at', '-id')
+        )
+        if not include_superseded:
+            orders_qs = orders_qs.filter(is_superseded=False)
+        orders_list = list(orders_qs)
+        active_orders = [o for o in orders_list if not o.is_superseded and o.status != FragmanSaleOrder.STATUS_CANCELLED]
+        non_refund_orders = [o for o in active_orders if o.status != FragmanSaleOrder.STATUS_REFUNDED]
+
+        total_spent = sum((Decimal(o.total_amount or 0) for o in non_refund_orders), Decimal('0.00'))
+        balance_due = sum((Decimal(o.balance_due or 0) for o in active_orders), Decimal('0.00'))
+        total_bottles = 0
+        total_ml = Decimal('0.00')
+        perfume_counts = {}
+        for o in non_refund_orders:
+            for it in o.items.all():
+                if it.is_return:
+                    continue
+                qty = int(it.quantity or 0)
+                total_bottles += qty
+                total_ml += Decimal(it.bottle_size_ml_snapshot or 0) * Decimal(qty)
+                pname = it.preset_name_snapshot or it.item_name
+                if pname:
+                    perfume_counts[pname] = perfume_counts.get(pname, 0) + qty
+
+        favorite_perfume = max(perfume_counts.items(), key=lambda kv: kv[1])[0] if perfume_counts else '-'
+        vip_tx = FragmanVIPCardTransaction.objects.filter(customer=cust).order_by('-created_at', '-id')[:100]
+
+        return Response({
+            'customer': FragmanCustomerSerializer(cust).data,
+            'orders': FragmanSaleOrderSerializer(orders_list, many=True).data,
+            'vip_transactions': FragmanVIPCardTransactionSerializer(vip_tx, many=True).data,
+            'stats': {
+                'total_orders': len(active_orders),
+                'total_spent': float(total_spent.quantize(Decimal('0.01'))),
+                'total_bottles': total_bottles,
+                'total_ml': float(total_ml.quantize(Decimal('0.01'))),
+                'balance_due': float(balance_due.quantize(Decimal('0.01'))),
+                'favorite_perfume': favorite_perfume,
+            },
+        })
 
     @action(detail=False, methods=['get'])
     def lookup(self, request):
@@ -571,6 +723,10 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
         search = (self.request.query_params.get('search') or '').strip()
         shift_id = self.request.query_params.get('register_shift')
         status_filter = self.request.query_params.get('status')
+        payment_method = (self.request.query_params.get('payment_method') or '').strip().lower()
+        start_date = (self.request.query_params.get('start_date') or '').strip()
+        end_date = (self.request.query_params.get('end_date') or '').strip()
+        ordering = (self.request.query_params.get('ordering') or 'desc').strip().lower()
         include_superseded = self.request.query_params.get('include_superseded', 'false').lower() == 'true'
         if not include_superseded:
             qs = qs.filter(is_superseded=False)
@@ -578,6 +734,20 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
             qs = qs.filter(register_shift_id=shift_id)
         if status_filter and status_filter != 'all':
             qs = qs.filter(status=status_filter)
+        if payment_method and payment_method != 'all':
+            qs = qs.filter(payment_method=payment_method)
+        if start_date:
+            try:
+                sd = datetime.strptime(start_date[:10], '%Y-%m-%d').date()
+                qs = qs.filter(created_at__gte=timezone.make_aware(datetime.combine(sd, datetime.min.time())))
+            except ValueError:
+                pass
+        if end_date:
+            try:
+                ed = datetime.strptime(end_date[:10], '%Y-%m-%d').date()
+                qs = qs.filter(created_at__lte=timezone.make_aware(datetime.combine(ed, datetime.max.time())))
+            except ValueError:
+                pass
         if search:
             qs = qs.filter(
                 Q(invoice_number__icontains=search)
@@ -585,7 +755,9 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
                 | Q(customer_name__icontains=search)
                 | Q(items__batch_number_snapshot__icontains=search)
             ).distinct()
-        return qs
+        if ordering == 'asc':
+            return qs.order_by('created_at', 'id')
+        return qs.order_by('-created_at', '-id')
 
     @action(detail=False, methods=['post'])
     def checkout(self, request):
@@ -1292,6 +1464,16 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
 
             FragmanSaleOrder.objects.filter(edited_from=order).update(edited_from=None)
             FragmanSaleOrder.objects.filter(superseded_by=order).update(superseded_by=None)
+            record_fragman_audit(
+                request,
+                module='sale',
+                action='delete',
+                entity_type='FragmanSaleOrder',
+                entity_id=order.id,
+                entity_ref=order.invoice_number,
+                summary=f"Permanently deleted sale {order.invoice_number} (₹{order.total_amount})",
+                before_data={'invoice_number': order.invoice_number, 'total_amount': str(order.total_amount), 'status': order.status, 'customer': order.customer_name or order.customer_phone},
+            )
             order.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -1497,3 +1679,63 @@ class FragmanProductAnalyticsView(APIView):
             is_all_time=is_all_time,
         )
         return Response(data)
+
+
+class FragmanAuditLogViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin/Owner-only unified chronological audit log for all Fragman operations."""
+    permission_classes = [HasFragmanAccess]
+    serializer_class = FragmanAuditLogSerializer
+
+    def list(self, request, *args, **kwargs):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can view Fragman audit logs."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can view Fragman audit logs."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().retrieve(request, *args, **kwargs)
+
+    def get_queryset(self):
+        qs = FragmanAuditLog.objects.all()
+        module = (self.request.query_params.get('module') or '').strip()
+        action_param = (self.request.query_params.get('action') or '').strip()
+        staff_q = (self.request.query_params.get('staff') or '').strip()
+        start_date = (self.request.query_params.get('start_date') or '').strip()
+        end_date = (self.request.query_params.get('end_date') or '').strip()
+        search = (self.request.query_params.get('search') or '').strip()
+
+        if module and module != 'all':
+            qs = qs.filter(module=module)
+        if action_param and action_param != 'all':
+            qs = qs.filter(action=action_param)
+        if staff_q:
+            qs = qs.filter(performed_by_name__icontains=staff_q)
+        if start_date:
+            try:
+                sd = datetime.strptime(start_date[:10], '%Y-%m-%d').date()
+                qs = qs.filter(created_at__gte=timezone.make_aware(datetime.combine(sd, datetime.min.time())))
+            except ValueError:
+                pass
+        if end_date:
+            try:
+                ed = datetime.strptime(end_date[:10], '%Y-%m-%d').date()
+                qs = qs.filter(created_at__lte=timezone.make_aware(datetime.combine(ed, datetime.max.time())))
+            except ValueError:
+                pass
+        if search:
+            qs = qs.filter(
+                Q(entity_ref__icontains=search)
+                | Q(summary__icontains=search)
+                | Q(reason__icontains=search)
+                | Q(performed_by_name__icontains=search)
+            )
+        return qs[:300]
