@@ -37,8 +37,12 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
     ingredients: [{ raw_material: '', percentage: '' }],
   });
 
-  // Smart Bottle-Size Pricing State (10ml, 20ml, 30ml, 50ml, 100ml)
+  // Smart Bottle-Size Pricing State (10ml, 20ml, 30ml, 50ml, 100ml + custom sizes)
+  const [bottleSizes, setBottleSizes] = useState(STANDARD_BOTTLE_SIZES);
+  const [selectedRawBottleId, setSelectedRawBottleId] = useState('');
+  const [newBottleSize, setNewBottleSize] = useState('');
   const [bottlePrices, setBottlePrices] = useState({}); // { '10': '100', '20': '200', ... }
+  const [bottlePackaging, setBottlePackaging] = useState({}); // { '10': rmId, ... }
   const [autoCalcActive, setAutoCalcActive] = useState(true);
   const [anchorSize, setAnchorSize] = useState(null);
 
@@ -98,8 +102,19 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
       ],
     });
     const emptyPrices = {};
-    STANDARD_BOTTLE_SIZES.forEach((sz) => { emptyPrices[String(sz)] = ''; });
+    const emptyPkg = {};
+    STANDARD_BOTTLE_SIZES.forEach((sz) => {
+      emptyPrices[String(sz)] = '';
+      const matchedBottle = rawMaterials.find(
+        (r) => r.material_type === 'packaging' && Number(r.capacity_ml) === sz
+      );
+      emptyPkg[String(sz)] = matchedBottle ? String(matchedBottle.id) : '';
+    });
+    setBottleSizes(STANDARD_BOTTLE_SIZES);
+    setSelectedRawBottleId('');
+    setNewBottleSize('');
     setBottlePrices(emptyPrices);
+    setBottlePackaging(emptyPkg);
     setAutoCalcActive(true);
     setAnchorSize(null);
     setPresetModalOpen(true);
@@ -116,16 +131,63 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
         percentage: String(ing.percentage),
       })),
     });
+    const mergedSizes = new Set(STANDARD_BOTTLE_SIZES);
+    (p.bottle_prices || []).forEach((bp) => mergedSizes.add(Number(bp.bottle_size_ml)));
+    const sortedSizes = Array.from(mergedSizes).sort((a, b) => a - b);
     const loadedPrices = {};
-    STANDARD_BOTTLE_SIZES.forEach((sz) => { loadedPrices[String(sz)] = ''; });
+    const loadedPkg = {};
+    sortedSizes.forEach((sz) => {
+      loadedPrices[String(sz)] = '';
+      loadedPkg[String(sz)] = '';
+    });
     (p.bottle_prices || []).forEach((bp) => {
       const key = String(Number(bp.bottle_size_ml));
       loadedPrices[key] = String(Number(bp.selling_price));
+      loadedPkg[key] = bp.packaging_material ? String(bp.packaging_material) : '';
     });
+    setBottleSizes(sortedSizes);
+    setNewBottleSize('');
     setBottlePrices(loadedPrices);
+    setBottlePackaging(loadedPkg);
     setAutoCalcActive(false); // Custom mode for existing presets so saved discounts aren't overwritten
     setAnchorSize(null);
     setPresetModalOpen(true);
+  };
+
+  const handleAddBottleFromRaw = () => {
+    let sz = parseFloat(newBottleSize);
+    let pkgId = '';
+    if (selectedRawBottleId) {
+      const rm = rmMap.get(String(selectedRawBottleId));
+      if (rm) {
+        pkgId = String(rm.id);
+        sz = rm.capacity_ml ? Number(rm.capacity_ml) : parseFloat((rm.name.match(/(\d+(?:\.\d+)?)\s*ml/i) || [])[1] || newBottleSize);
+      }
+    }
+    if (!sz || isNaN(sz) || sz <= 0) return;
+    const key = String(sz);
+    if (!bottleSizes.includes(sz)) {
+      const nextSizes = [...bottleSizes, sz].sort((a, b) => a - b);
+      setBottleSizes(nextSizes);
+      if (autoCalcActive && anchorSize && parseFloat(bottlePrices[anchorSize]) > 0) {
+        const ratePerMl = parseFloat(bottlePrices[anchorSize]) / parseFloat(anchorSize);
+        const calc = ratePerMl * sz;
+        setBottlePrices((prev) => ({ ...prev, [key]: Number.isInteger(calc) ? String(calc) : calc.toFixed(2) }));
+      } else {
+        setBottlePrices((prev) => ({ ...prev, [key]: '' }));
+      }
+    }
+    if (pkgId) {
+      setBottlePackaging((prev) => ({ ...prev, [key]: pkgId }));
+    }
+    setSelectedRawBottleId('');
+    setNewBottleSize('');
+  };
+
+  const handleRemoveBottleSize = (sz) => {
+    const key = String(sz);
+    setBottleSizes((prev) => prev.filter((s) => s !== sz));
+    if (anchorSize === key) setAnchorSize(null);
   };
 
   // Smart First-Field Auto-Calculation -> Switches to Custom Mode on 2nd field edit
@@ -136,13 +198,13 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
       const num = parseFloat(rawValue);
       if (!rawValue || isNaN(num) || num <= 0) {
         const cleared = {};
-        STANDARD_BOTTLE_SIZES.forEach((sz) => { cleared[String(sz)] = String(sz) === key ? rawValue : ''; });
+        bottleSizes.forEach((sz) => { cleared[String(sz)] = String(sz) === key ? rawValue : ''; });
         setBottlePrices(cleared);
         return;
       }
       const ratePerMl = num / sizeMl;
       const next = {};
-      STANDARD_BOTTLE_SIZES.forEach((sz) => {
+      bottleSizes.forEach((sz) => {
         if (String(sz) === key) {
           next[key] = rawValue;
         } else {
@@ -161,7 +223,7 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
   const handleSavePreset = async (e) => {
     e.preventDefault();
     try {
-      const bottlePricesPayload = STANDARD_BOTTLE_SIZES
+      const bottlePricesPayload = bottleSizes
         .filter((sz) => {
           const v = parseFloat(bottlePrices[String(sz)]);
           return !isNaN(v) && v > 0;
@@ -169,6 +231,7 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
         .map((sz) => ({
           bottle_size_ml: sz.toFixed(2),
           selling_price: parseFloat(bottlePrices[String(sz)]).toFixed(2),
+          packaging_material: bottlePackaging[String(sz)] ? Number(bottlePackaging[String(sz)]) : null,
           is_active: true,
         }));
 
@@ -445,7 +508,7 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
               </div>
             </div>
 
-            {/* Smart Bottle-Size Pricing */}
+            {/* Smart Bottle-Size Pricing & Add Bottle */}
             <div style={{ padding: '12px 14px', borderRadius: 'var(--radius-lg)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
                 <label style={{ fontSize: '0.82rem', fontWeight: 700 }}>POS Bottle Selling Prices (₹)</label>
@@ -456,10 +519,22 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
               <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', marginBottom: '10px' }}>
                 Enter any 1st bottle price to auto-calculate all sizes proportionally; edit any 2nd size to customize discounted prices independently.
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '8px' }}>
-                {STANDARD_BOTTLE_SIZES.map((sz) => (
-                  <div key={sz}>
-                    <label style={{ fontSize: '0.74rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>{sz} ml</label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(105px, 1fr))', gap: '8px' }}>
+                {bottleSizes.map((sz) => (
+                  <div key={sz} style={{ position: 'relative' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                      <label style={{ fontSize: '0.74rem', fontWeight: 700 }}>{sz} ml</label>
+                      {!STANDARD_BOTTLE_SIZES.includes(sz) && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveBottleSize(sz)}
+                          style={{ background: 'none', border: 'none', color: '#F87171', cursor: 'pointer', padding: 0, lineHeight: 1 }}
+                          title="Remove custom bottle size"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="number"
                       step="0.01"
@@ -468,8 +543,63 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
                       value={bottlePrices[String(sz)] ?? ''}
                       onChange={(e) => handleBottlePriceChange(sz, e.target.value)}
                     />
+                    {rawMaterials.some((r) => r.material_type === 'packaging') && (
+                      <select
+                        className="form-select"
+                        style={{ marginTop: '4px', fontSize: '0.72rem', padding: '4px 24px 4px 6px' }}
+                        value={bottlePackaging[String(sz)] ?? ''}
+                        onChange={(e) => setBottlePackaging((prev) => ({ ...prev, [String(sz)]: e.target.value }))}
+                        title="Optional empty bottle deducted on POS sale"
+                      >
+                        <option value="">No bottle link</option>
+                        {rawMaterials.filter((r) => r.material_type === 'packaging').map((r) => (
+                          <option key={r.id} value={r.id}>{r.name}</option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 ))}
+              </div>
+
+              {/* Add Bottle from Raw Materials */}
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '10px', paddingTop: '10px', borderTop: '1px solid var(--border-subtle)' }}>
+                <select
+                  className="form-select"
+                  style={{ flex: 1, minWidth: '200px' }}
+                  value={selectedRawBottleId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedRawBottleId(id);
+                    const rm = rmMap.get(String(id));
+                    if (rm?.capacity_ml) setNewBottleSize(String(Number(rm.capacity_ml)));
+                  }}
+                >
+                  <option value="">Select bottle from Raw Materials...</option>
+                  {rawMaterials.filter((r) => r.material_type === 'packaging').map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}{r.capacity_ml ? ` (${Number(r.capacity_ml)} ml)` : ''} — {Number(r.stock_qty)} pcs
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  step="0.1"
+                  className="form-input"
+                  style={{ width: '115px' }}
+                  placeholder="Size (ml)"
+                  value={newBottleSize}
+                  onChange={(e) => setNewBottleSize(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddBottleFromRaw(); } }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleAddBottleFromRaw}
+                  style={{ fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <Plus size={14} />
+                  <span>Add Bottle</span>
+                </button>
               </div>
             </div>
 

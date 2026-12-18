@@ -137,6 +137,13 @@ class FragmanRawMaterial(models.Model):
     sku = models.CharField(max_length=64, unique=True, blank=True, db_index=True)
     material_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default=TYPE_OIL, db_index=True)
     unit = models.CharField(max_length=10, choices=UNIT_CHOICES, default=UNIT_ML)
+    capacity_ml = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Bottle volume capacity in ml (for packaging bottles)."
+    )
     stock_qty = models.DecimalField(max_digits=14, decimal_places=3, default=Decimal('0.000'))
     cost_per_unit = models.DecimalField(
         max_digits=12,

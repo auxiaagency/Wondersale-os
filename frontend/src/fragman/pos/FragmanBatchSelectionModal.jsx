@@ -167,8 +167,15 @@ export default function FragmanBatchSelectionModal({
               <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '8px' }}>
                 2. Choose Bottle Size to Fill
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '8px' }}>
-                {STANDARD_SIZES.map((sz) => {
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(92px, 1fr))', gap: '8px' }}>
+                {Array.from(
+                  new Set([
+                    ...STANDARD_SIZES,
+                    ...((preset.bottle_prices || []).map((bp) => Number(bp.bottle_size_ml))),
+                  ])
+                )
+                  .sort((a, b) => a - b)
+                  .map((sz) => {
                   const cfgPrice = getPriceForSize(sz);
                   const active = selectedSizeMl === sz;
                   const fits = sz <= availableBatchMl;

@@ -46,6 +46,7 @@ export default function FragmanRawMaterialsView({ refreshTick, onUpdated }) {
     stock_qty: '0',
     cost_per_unit: '0',
     low_stock_threshold: '100',
+    capacity_ml: '',
     supplier_name: '',
     notes: '',
   });
@@ -87,6 +88,7 @@ export default function FragmanRawMaterialsView({ refreshTick, onUpdated }) {
       stock_qty: '0',
       cost_per_unit: '0',
       low_stock_threshold: typeFilter === 'packaging' ? '20' : '100',
+      capacity_ml: typeFilter === 'packaging' ? '50' : '',
       supplier_name: '',
       notes: '',
     });
@@ -104,6 +106,7 @@ export default function FragmanRawMaterialsView({ refreshTick, onUpdated }) {
       stock_qty: String(rm.stock_qty),
       cost_per_unit: String(rm.cost_per_unit),
       low_stock_threshold: String(rm.low_stock_threshold),
+      capacity_ml: rm.capacity_ml ? String(rm.capacity_ml) : '',
       supplier_name: rm.supplier_name || '',
       notes: rm.notes || '',
     });
@@ -120,6 +123,7 @@ export default function FragmanRawMaterialsView({ refreshTick, onUpdated }) {
       }
       const payload = {
         ...form,
+        capacity_ml: form.material_type === 'packaging' && form.capacity_ml ? Number(form.capacity_ml).toFixed(2) : null,
         cost_per_unit: computedCost.toFixed(4),
       };
       if (editingItem) {
@@ -362,6 +366,20 @@ export default function FragmanRawMaterialsView({ refreshTick, onUpdated }) {
                 </select>
               </div>
             </div>
+
+            {form.material_type === 'packaging' && (
+              <div>
+                <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Bottle Capacity (ml) — used in Presets &amp; POS</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  className="form-input"
+                  value={form.capacity_ml}
+                  onChange={(e) => setForm({ ...form, capacity_ml: e.target.value })}
+                  placeholder="e.g. 10, 20, 30, 50, 100"
+                />
+              </div>
+            )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
               <div>
