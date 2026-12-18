@@ -110,6 +110,8 @@ export const fetchFragmanBatches = (params = {}) => {
 };
 export const reverseFragmanBatch = (batchId, reason = '') =>
   jsonRequest(`/batches/${batchId}/reverse/`, 'POST', { reason });
+export const deleteFragmanBatch = (batchId) =>
+  apiRequest(`/batches/${batchId}/`, { method: 'DELETE' });
 export const toggleFragmanBatchLocation = (batchId, location = null) =>
   jsonRequest(`/batches/${batchId}/toggle-location/`, 'POST', location ? { location } : {});
 

@@ -166,6 +166,7 @@ export default function FragmanShell({ currentUser, onBackToLauncher }) {
       >
         {activeTab === 'overview' && (
           <FragmanOverviewView
+            currentUser={currentUser}
             storeConfig={storeConfig}
             refreshTick={refreshTick}
             onNavigateTab={setActiveTab}

@@ -44,3 +44,18 @@ def is_fragman_head_cashier_or_owner(staff) -> bool:
     if not role:
         return False
     return getattr(role, 'is_owner', False) or getattr(role, 'cashier_role', '') == 'head_cashier'
+
+
+def is_fragman_strict_admin(staff) -> bool:
+    """Allows destructive admin actions strictly for Owner or Admin accounts."""
+    if not staff or not staff.is_active:
+        return False
+    if getattr(staff, 'is_owner', False):
+        return True
+    role = getattr(staff, 'role', None)
+    if not role:
+        return False
+    if getattr(role, 'is_owner', False) or getattr(role, 'is_admin', False):
+        return True
+    role_name = (getattr(role, 'name', '') or '').strip().lower()
+    return any(kw in role_name for kw in ('owner', 'admin', 'administrator'))

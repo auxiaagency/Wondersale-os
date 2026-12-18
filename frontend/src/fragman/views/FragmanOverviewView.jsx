@@ -11,17 +11,27 @@ import {
   Store,
   Archive,
   X,
+  Trash2,
 } from 'lucide-react';
 import {
   fetchFragmanOverview,
   fetchFragmanBatches,
   fetchFragmanSales,
   reverseFragmanBatch,
+  deleteFragmanBatch,
   toggleFragmanBatchLocation,
 } from '../api/fragmanApi';
 import FragmanReceiptModal from '../pos/FragmanReceiptModal';
 
-export default function FragmanOverviewView({ storeConfig, refreshTick, onNavigateTab }) {
+export default function FragmanOverviewView({ currentUser, storeConfig, refreshTick, onNavigateTab }) {
+  const roleName = (currentUser?.role_details?.name || '').toLowerCase();
+  const isAdminOrOwner = Boolean(
+    currentUser?.is_owner ||
+    currentUser?.role_details?.is_owner ||
+    currentUser?.role_details?.is_admin ||
+    roleName.includes('owner') ||
+    roleName.includes('admin')
+  );
   const [subTab, setSubTab] = useState('batches'); // 'batches' | 'finished_oil' | 'sales'
   const [overview, setOverview] = useState(null);
   const [batches, setBatches] = useState([]);
@@ -62,6 +72,19 @@ export default function FragmanOverviewView({ storeConfig, refreshTick, onNaviga
     try {
       await reverseFragmanBatch(batch.id, reason);
       setFeedback({ type: 'success', msg: `Batch ${batch.batch_number} reversed and raw materials restored.` });
+      loadAll();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err.message });
+    }
+  };
+
+  const handleDeleteBatch = async (batch) => {
+    if (!window.confirm(`Permanently delete batch ${batch.batch_number} (${batch.preset_name_snapshot})?`)) {
+      return;
+    }
+    try {
+      await deleteFragmanBatch(batch.id);
+      setFeedback({ type: 'success', msg: `Deleted batch ${batch.batch_number}.` });
       loadAll();
     } catch (err) {
       setFeedback({ type: 'error', msg: err.message });
@@ -312,17 +335,30 @@ export default function FragmanOverviewView({ storeConfig, refreshTick, onNaviga
                         </span>
                       </td>
                       <td style={{ padding: '10px', textAlign: 'right' }}>
-                        {b.status === 'active' && remMl === prodMl && prodMl > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleReverseBatch(b)}
-                            className="btn btn-secondary"
-                            style={{ fontSize: '0.75rem', padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                          >
-                            <RotateCcw size={13} />
-                            <span>Reverse</span>
-                          </button>
-                        )}
+                        <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                          {b.status === 'active' && remMl === prodMl && prodMl > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleReverseBatch(b)}
+                              className="btn btn-secondary"
+                              style={{ fontSize: '0.75rem', padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                            >
+                              <RotateCcw size={13} />
+                              <span>Reverse</span>
+                            </button>
+                          )}
+                          {isAdminOrOwner && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteBatch(b)}
+                              className="btn btn-secondary"
+                              style={{ fontSize: '0.75rem', padding: '5px 8px', color: '#F87171' }}
+                              title="Delete Batch (Admin Only)"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

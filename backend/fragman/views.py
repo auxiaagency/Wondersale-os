@@ -4,7 +4,7 @@ from django.db import transaction
 from django.db.models import Q, Count, Sum, ProtectedError
 from django.http import HttpResponse
 from django.utils import timezone
-from rest_framework import viewsets, status
+from rest_framework import viewsets, status, mixins
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -45,7 +45,7 @@ from .serializers import (
     FragmanOperatingExpenseSerializer,
     FragmanOwnerExpenseRecordSerializer,
 )
-from .permissions import HasFragmanAccess, is_fragman_admin_or_owner, is_fragman_head_cashier_or_owner
+from .permissions import HasFragmanAccess, is_fragman_admin_or_owner, is_fragman_head_cashier_or_owner, is_fragman_strict_admin
 from .services.production import produce_perfume_batch, reverse_production_batch
 from .services.analytics import compute_fragman_financial_analysis, compute_fragman_product_analytics
 from .whatsapp_service import send_fragman_whatsapp_receipt
@@ -376,7 +376,12 @@ class FragmanPerfumePresetViewSet(viewsets.ModelViewSet):
         return Response(FragmanPerfumePresetSerializer(preset).data)
 
 
-class FragmanProductionBatchViewSet(viewsets.ReadOnlyModelViewSet):
+class FragmanProductionBatchViewSet(
+    mixins.RetrieveModelMixin,
+    mixins.ListModelMixin,
+    mixins.DestroyModelMixin,
+    viewsets.GenericViewSet,
+):
     permission_classes = [HasFragmanAccess]
     serializer_class = FragmanProductionBatchSerializer
 
@@ -417,6 +422,15 @@ class FragmanProductionBatchViewSet(viewsets.ReadOnlyModelViewSet):
             )
         batch.save(update_fields=['location'])
         return Response(FragmanProductionBatchSerializer(batch).data)
+
+    def destroy(self, request, *args, **kwargs):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can delete production batches."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
 
     @action(detail=True, methods=['post'])
     def reverse(self, request, pk=None):
