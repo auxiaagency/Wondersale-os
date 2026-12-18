@@ -1054,16 +1054,52 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
             if not items_payload:
                 raise ValidationError({"items": "Amended bill must contain at least one item."})
 
-            # 2. Deduct ml for amended items
+            requested_status = data.get('status')
+            orig_items_list = list(orig.items.all())
+
+            # 2. Build amended lines (skip preset/batch deduction when cancelling a bill)
             new_lines = []
             subtotal = Decimal('0.00')
-            for row in items_payload:
+            for idx, row in enumerate(items_payload):
                 qty = int(row.get('quantity', 1))
                 if qty <= 0:
                     raise ValidationError({"items": "Item quantity must be at least 1."})
                 bottle_size_ml = Decimal(str(row.get('bottle_size_ml') or '50')).quantize(Decimal('0.01'))
-                preset_id = int(row['preset_id'])
-                preset = FragmanPerfumePreset.objects.get(id=preset_id)
+                raw_preset_id = row.get('preset_id')
+                preset = (
+                    FragmanPerfumePreset.objects.filter(id=int(raw_preset_id)).first()
+                    if raw_preset_id
+                    else None
+                )
+                orig_item = orig_items_list[idx] if idx < len(orig_items_list) else None
+
+                if requested_status == FragmanSaleOrder.STATUS_CANCELLED or not preset:
+                    if not preset and not orig_item and not row.get('item_name'):
+                        raise ValidationError({"items": "Please select a valid fragrance preset for each item."})
+                    unit_price = Decimal(str(row.get('unit_selling_price', orig_item.unit_selling_price if orig_item else '0'))).quantize(Decimal('0.01'))
+                    line_total = (unit_price * Decimal(qty)).quantize(Decimal('0.01'))
+                    subtotal += line_total
+                    new_lines.append(FragmanSaleOrderItem(
+                        preset=preset,
+                        batch=(orig_item.batch if orig_item else None),
+                        item_name=row.get('item_name') or (orig_item.item_name if orig_item else f"{preset.name} {float(bottle_size_ml):g}ml"),
+                        item_uid=(orig_item.item_uid if orig_item else (preset.uid or preset.code if preset else '')),
+                        preset_name_snapshot=(orig_item.preset_name_snapshot if orig_item else (preset.name if preset else '')),
+                        bottle_size_ml_snapshot=bottle_size_ml,
+                        volume_deducted_ml=Decimal('0.000'),
+                        batch_number_snapshot=(orig_item.batch_number_snapshot if orig_item else ''),
+                        batch_made_at_snapshot=(orig_item.batch_made_at_snapshot if orig_item else None),
+                        unit_cost_price=(orig_item.unit_cost_price if orig_item else Decimal('0.00')),
+                        unit_selling_price=unit_price,
+                        unit_mrp=unit_price,
+                        quantity=qty,
+                        total_price=line_total,
+                        hsn_code_snapshot=(orig_item.hsn_code_snapshot if orig_item else '3303'),
+                        hsn_gst_rate_snapshot=(orig_item.hsn_gst_rate_snapshot if orig_item else Decimal('18.00')),
+                    ))
+                    continue
+
+                preset_id = preset.id
                 bid = row.get('batch_id')
                 batch = (
                     FragmanProductionBatch.objects.select_for_update().get(id=int(bid))
@@ -1115,15 +1151,6 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
             discount_amt = Decimal(str(data.get('discount_amount', orig.discount_amount) or '0')).quantize(Decimal('0.01'))
             total_amount = max(Decimal('0.00'), subtotal - discount_amt).quantize(Decimal('0.01'))
             payment_method = (data.get('payment_method') or orig.payment_method or 'cash').lower()
-            requested_status = data.get('status')
-            if requested_status == FragmanSaleOrder.STATUS_CANCELLED:
-                # If cancelling bill, restore newly deducted ml back
-                for nl in new_lines:
-                    if nl.batch_id:
-                        b = FragmanProductionBatch.objects.select_for_update().get(id=nl.batch_id)
-                        b.volume_remaining_ml = (Decimal(b.volume_remaining_ml) + Decimal(nl.volume_deducted_ml)).quantize(Decimal('0.001'))
-                        b.status = FragmanProductionBatch.STATUS_ACTIVE
-                        b.save(update_fields=['volume_remaining_ml', 'status'])
 
             cfg = FragmanStoreConfig.get_active_config()
             if cfg.enable_gst and requested_status != FragmanSaleOrder.STATUS_CANCELLED:
@@ -1233,6 +1260,41 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
 
         return Response(FragmanSaleOrderSerializer(new_order).data, status=status.HTTP_200_OK)
 
+    def destroy(self, request, *args, **kwargs):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can delete past sales."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        with transaction.atomic():
+            order = (
+                FragmanSaleOrder.objects
+                .select_for_update()
+                .prefetch_related('items')
+                .filter(pk=kwargs.get('pk'))
+                .first()
+            )
+            if not order:
+                return Response({"detail": "Sale order not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            # Restore ml back onto active/existing batches when deleting an active bill
+            if not order.is_superseded and order.status != FragmanSaleOrder.STATUS_CANCELLED:
+                for oi in order.items.all():
+                    if oi.batch_id and not oi.is_return:
+                        b = FragmanProductionBatch.objects.select_for_update().filter(id=oi.batch_id).first()
+                        if b:
+                            restore_ml = (Decimal(oi.bottle_size_ml_snapshot or 0) * Decimal(oi.quantity or 0)).quantize(Decimal('0.001'))
+                            b.volume_remaining_ml = (Decimal(b.volume_remaining_ml) + restore_ml).quantize(Decimal('0.001'))
+                            if b.status == FragmanProductionBatch.STATUS_DEPLETED and b.volume_remaining_ml > 0:
+                                b.status = FragmanProductionBatch.STATUS_ACTIVE
+                            b.save(update_fields=['volume_remaining_ml', 'status'])
+
+            FragmanSaleOrder.objects.filter(edited_from=order).update(edited_from=None)
+            FragmanSaleOrder.objects.filter(superseded_by=order).update(superseded_by=None)
+            order.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
 
 class FragmanCounterPayoutViewSet(viewsets.ModelViewSet):
     permission_classes = [HasFragmanAccess]
@@ -1244,6 +1306,15 @@ class FragmanCounterPayoutViewSet(viewsets.ModelViewSet):
         if shift_id:
             qs = qs.filter(register_shift_id=shift_id)
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can delete counter payouts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         staff_id, staff_name = _staff_meta(self.request)
@@ -1379,6 +1450,15 @@ class FragmanOwnerExpenseRecordViewSet(viewsets.ModelViewSet):
         rec.paid_at = timezone.now()
         rec.save(update_fields=['payment_status', 'paid_at', 'updated_at'])
         return Response(FragmanOwnerExpenseRecordSerializer(rec).data)
+
+    def destroy(self, request, *args, **kwargs):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can delete owner expense records."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
 
 
 class FragmanFinancialAnalysisView(APIView):

@@ -146,6 +146,7 @@ export const checkoutFragmanSale = (data) => jsonRequest('/sales/checkout/', 'PO
 export const processFragmanReturn = (data) => jsonRequest('/sales/process-return/', 'POST', data);
 export const recordFragmanDuePayment = (orderId, data) => jsonRequest(`/sales/${orderId}/record-payment/`, 'POST', data);
 export const editFragmanSaleOrder = (orderId, data) => jsonRequest(`/sales/${orderId}/edit-bill/`, 'POST', data);
+export const deleteFragmanSaleOrder = (orderId) => apiRequest(`/sales/${orderId}/`, { method: 'DELETE' });
 export const fetchFragmanEditLogs = () => apiRequest('/sales/edit-logs/');
 export const sendFragmanSaleWhatsApp = (orderId, pdfBlob = null) => {
   const form = new FormData();
@@ -160,6 +161,7 @@ export const fetchFragmanCounterPayouts = (params = {}) => {
   return apiRequest(`/counter-payouts/${qs ? `?${qs}` : ''}`);
 };
 export const createFragmanCounterPayout = (data) => jsonRequest('/counter-payouts/', 'POST', data);
+export const deleteFragmanCounterPayout = (id) => apiRequest(`/counter-payouts/${id}/`, { method: 'DELETE' });
 
 export const fetchFragmanCurrentShift = () => apiRequest('/register-shifts/current/');
 export const openFragmanShift = (data) => jsonRequest('/register-shifts/open/', 'POST', data);
@@ -187,3 +189,4 @@ export const fetchFragmanOwnerExpenses = () => apiRequest('/owner-expenses/');
 export const createFragmanOwnerExpense = (formData) =>
   apiRequest('/owner-expenses/', { method: 'POST', body: formData });
 export const markFragmanOwnerExpensePaid = (id) => jsonRequest(`/owner-expenses/${id}/mark-paid/`, 'POST', {});
+export const deleteFragmanOwnerExpense = (id) => apiRequest(`/owner-expenses/${id}/`, { method: 'DELETE' });

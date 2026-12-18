@@ -182,3 +182,57 @@ class FragmanSuiteTestCase(TestCase):
         self.assertEqual(logs_res.status_code, 200)
         self.assertEqual(len(logs_res.data), 1)
         self.assertEqual(logs_res.data[0]['reason'], 'Customer upgraded second bottle')
+
+        # 7. Cancel/void an amended bill even after its batch & preset are deleted
+        edited_id = edit_res.data['id']
+        self.assertEqual(self.client.delete(f'/api/fragman/batches/{batch_id}/').status_code, 204)
+        self.assertEqual(self.client.delete(f'/api/fragman/presets/{preset_id}/').status_code, 204)
+        cancel_res = self.client.post(f'/api/fragman/sales/{edited_id}/edit-bill/', {
+            'status': 'cancelled',
+            'reason': 'Remove test bill after preset deleted',
+            'items': [
+                {'preset_id': None, 'bottle_size_ml': '50', 'quantity': 1, 'unit_selling_price': '300.00', 'item_name': 'IceFresh 50ml'},
+            ],
+        }, format='json')
+        self.assertEqual(cancel_res.status_code, 200)
+        self.assertEqual(cancel_res.data['status'], 'cancelled')
+        fa_cancelled = self.client.get('/api/fragman/financial-analysis/?all_time=true')
+        self.assertEqual(Decimal(str(fa_cancelled.data['summary']['net_sales'])), Decimal('0.00'))
+
+        # 8. Permanently delete past bill, counter payout, & operating expense -> Accounts & Finance reflects deletions
+        cancelled_id = cancel_res.data['id']
+        exp_res = self.client.post('/api/fragman/operating-expenses/', {
+            'category': 'packaging',
+            'title': 'Test Bottle Expense',
+            'amount': '500.00',
+            'expense_date': '2026-12-18',
+        }, format='json')
+        self.assertEqual(exp_res.status_code, 201)
+        payout_res = self.client.post('/api/fragman/counter-payouts/', {
+            'paid_to': 'Courier Test',
+            'category': 'daily_expense',
+            'amount': '200.00',
+            'payment_method': 'cash',
+        }, format='json')
+        self.assertEqual(payout_res.status_code, 201)
+
+        # Non-admin blocked from deleting sale or payout
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer tok_cash_01')
+        self.assertEqual(self.client.delete(f'/api/fragman/sales/{cancelled_id}/').status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/fragman/counter-payouts/{payout_res.data['id']}/").status_code, 403)
+
+        # Owner deletes them cleanly and Accounts & Finance zeroes out
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer tok_owner_01')
+        self.assertEqual(self.client.delete(f'/api/fragman/sales/{cancelled_id}/').status_code, 204)
+        self.assertEqual(self.client.delete(f"/api/fragman/operating-expenses/{exp_res.data['id']}/").status_code, 204)
+        self.assertEqual(self.client.delete(f"/api/fragman/counter-payouts/{payout_res.data['id']}/").status_code, 204)
+
+        fa_clean = self.client.get('/api/fragman/financial-analysis/?all_time=true')
+        self.assertEqual(Decimal(str(fa_clean.data['summary']['net_sales'])), Decimal('0.00'))
+        self.assertEqual(Decimal(str(fa_clean.data['summary']['operating_expenses'])), Decimal('0.00'))
+        self.assertEqual(Decimal(str(fa_clean.data['summary']['counter_payouts'])), Decimal('0.00'))
+        self.assertEqual(Decimal(str(fa_clean.data['summary']['net_profit'])), Decimal('0.00'))
+        self.assertEqual(len(fa_clean.data['perfumes_ranking']), 0)
+        ledger_clean = self.client.get('/api/fragman/sales/ledger-summary/')
+        self.assertEqual(ledger_clean.data['count'], 0)
+        self.assertEqual(ledger_clean.data['gross_sales'], 0.0)

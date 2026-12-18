@@ -170,6 +170,7 @@ export default function FragmanShell({ currentUser, onBackToLauncher }) {
             storeConfig={storeConfig}
             refreshTick={refreshTick}
             onNavigateTab={setActiveTab}
+            onUpdated={triggerRefresh}
           />
         )}
         {activeTab === 'pos' && (
@@ -197,6 +198,7 @@ export default function FragmanShell({ currentUser, onBackToLauncher }) {
             currentUser={currentUser}
             storeConfig={storeConfig}
             refreshTick={refreshTick}
+            onUpdated={triggerRefresh}
           />
         )}
         {activeTab === 'settings' && (

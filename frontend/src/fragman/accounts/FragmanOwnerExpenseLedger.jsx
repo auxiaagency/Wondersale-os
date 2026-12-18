@@ -1,8 +1,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Plus, CheckCircle2 } from 'lucide-react';
-import { fetchFragmanOwnerExpenses, createFragmanOwnerExpense, markFragmanOwnerExpensePaid } from '../api/fragmanApi';
+import { Plus, CheckCircle2, Trash2 } from 'lucide-react';
+import { fetchFragmanOwnerExpenses, createFragmanOwnerExpense, markFragmanOwnerExpensePaid, deleteFragmanOwnerExpense } from '../api/fragmanApi';
 
-export default function FragmanOwnerExpenseLedger({ refreshTick }) {
+export default function FragmanOwnerExpenseLedger({ currentUser, refreshTick, onUpdated }) {
+  const roleName = (currentUser?.role_details?.name || '').toLowerCase();
+  const isAdminOrOwner = Boolean(
+    currentUser?.is_owner ||
+    currentUser?.role_details?.is_owner ||
+    currentUser?.role_details?.is_admin ||
+    roleName.includes('owner') ||
+    roleName.includes('admin')
+  );
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState({ title: '', vendor_name: '', amount: '', expense_date: new Date().toISOString().slice(0, 10), payment_status: 'paid', notes: '' });
@@ -28,6 +36,18 @@ export default function FragmanOwnerExpenseLedger({ refreshTick }) {
     await createFragmanOwnerExpense(fd);
     setForm({ title: '', vendor_name: '', amount: '', expense_date: new Date().toISOString().slice(0, 10), payment_status: 'paid', notes: '' });
     load();
+    onUpdated?.();
+  };
+
+  const handleDelete = async (r) => {
+    if (!window.confirm(`Delete owner expense ${r.record_number} (${r.title})?`)) return;
+    try {
+      await deleteFragmanOwnerExpense(r.id);
+      load();
+      onUpdated?.();
+    } catch (err) {
+      window.alert(err.message);
+    }
   };
 
   return (
@@ -85,11 +105,18 @@ export default function FragmanOwnerExpenseLedger({ refreshTick }) {
                   <td style={{ padding: '10px', fontWeight: 800 }}>₹{Number(r.amount).toFixed(2)}</td>
                   <td style={{ padding: '10px' }}>{r.payment_status.toUpperCase()}</td>
                   <td style={{ padding: '10px', textAlign: 'right' }}>
-                    {r.payment_status === 'pending' && (
-                      <button type="button" className="btn btn-primary" style={{ padding: '4px 8px', fontSize: '0.75rem' }} onClick={() => markFragmanOwnerExpensePaid(r.id).then(load)}>
-                        <CheckCircle2 size={13} /> Mark Paid
-                      </button>
-                    )}
+                    <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                      {r.payment_status === 'pending' && (
+                        <button type="button" className="btn btn-primary" style={{ padding: '4px 8px', fontSize: '0.75rem' }} onClick={() => markFragmanOwnerExpensePaid(r.id).then(() => { load(); onUpdated?.(); })}>
+                          <CheckCircle2 size={13} /> Mark Paid
+                        </button>
+                      )}
+                      {isAdminOrOwner && (
+                        <button type="button" className="btn btn-secondary" style={{ padding: '4px 8px', color: '#F87171' }} onClick={() => handleDelete(r)} title="Delete Owner Expense (Admin)">
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))

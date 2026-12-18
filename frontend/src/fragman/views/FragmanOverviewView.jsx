@@ -21,11 +21,12 @@ import {
   reverseFragmanBatch,
   deleteFragmanBatch,
   toggleFragmanBatchLocation,
+  deleteFragmanSaleOrder,
 } from '../api/fragmanApi';
 import FragmanReceiptModal from '../pos/FragmanReceiptModal';
 import FragmanEditPastBillModal from '../accounts/FragmanEditPastBillModal';
 
-export default function FragmanOverviewView({ currentUser, storeConfig, refreshTick, onNavigateTab }) {
+export default function FragmanOverviewView({ currentUser, storeConfig, refreshTick, onNavigateTab, onUpdated }) {
   const roleName = (currentUser?.role_details?.name || '').toLowerCase();
   const isAdminOrOwner = Boolean(
     currentUser?.is_owner ||
@@ -76,6 +77,7 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
       await reverseFragmanBatch(batch.id, reason);
       setFeedback({ type: 'success', msg: `Batch ${batch.batch_number} reversed and raw materials restored.` });
       loadAll();
+      onUpdated?.();
     } catch (err) {
       setFeedback({ type: 'error', msg: err.message });
     }
@@ -89,6 +91,21 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
       await deleteFragmanBatch(batch.id);
       setFeedback({ type: 'success', msg: `Deleted batch ${batch.batch_number}.` });
       loadAll();
+      onUpdated?.();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err.message });
+    }
+  };
+
+  const handleDeleteSale = async (ord) => {
+    if (!window.confirm(`Permanently delete invoice ${ord.invoice_number}? Active batch ml (if still present) will be restored and Accounts & Finance will update immediately.`)) {
+      return;
+    }
+    try {
+      await deleteFragmanSaleOrder(ord.id);
+      setFeedback({ type: 'success', msg: `Deleted invoice ${ord.invoice_number}. Accounts & Finance updated.` });
+      loadAll();
+      onUpdated?.();
     } catch (err) {
       setFeedback({ type: 'error', msg: err.message });
     }
@@ -422,8 +439,12 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
                 </tr>
               ) : (
                 sales.map((ord) => (
-                  <tr key={ord.id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
-                    <td style={{ padding: '10px', fontFamily: 'monospace', fontWeight: 700 }}>{ord.invoice_number}</td>
+                  <tr key={ord.id} style={{ borderBottom: '1px solid var(--border-subtle)', opacity: (ord.is_superseded || ord.status === 'cancelled') ? 0.55 : 1 }}>
+                    <td style={{ padding: '10px', fontFamily: 'monospace', fontWeight: 700 }}>
+                      <div>{ord.invoice_number}</div>
+                      {ord.is_edited_bill && <span style={{ fontSize: '0.68rem', color: '#F59E0B', display: 'block', fontWeight: 800 }}>EDITED</span>}
+                      {ord.status === 'cancelled' && <span style={{ fontSize: '0.68rem', color: '#F87171', display: 'block', fontWeight: 800 }}>CANCELLED</span>}
+                    </td>
                     <td style={{ padding: '10px', fontSize: '0.82rem' }}>
                       {new Date(ord.created_at).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
                     </td>
@@ -465,6 +486,17 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
                             <span>Edit</span>
                           </button>
                         )}
+                        {isAdminOrOwner && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSale(ord)}
+                            className="btn btn-secondary"
+                            style={{ fontSize: '0.75rem', padding: '5px 8px', color: '#F87171' }}
+                            title="Delete Sale Permanently (Admin Only)"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -490,6 +522,7 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
           onSaved={() => {
             setEditingOrder(null);
             loadAll();
+            onUpdated?.();
           }}
         />
       )}

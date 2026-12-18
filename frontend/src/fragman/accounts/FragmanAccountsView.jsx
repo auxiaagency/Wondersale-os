@@ -30,8 +30,9 @@ const EXPENSE_CATEGORIES = [
   { id: 'other', name: 'Other Operating Expense' },
 ];
 
-export default function FragmanAccountsView({ currentUser, storeConfig, refreshTick }) {
+export default function FragmanAccountsView({ currentUser, storeConfig, refreshTick, onUpdated }) {
   const [activeTab, setActiveTab] = useState('analysis');
+  const [localTick, setLocalTick] = useState(0);
   const [expenses, setExpenses] = useState([]);
   const [expForm, setExpForm] = useState({
     category: 'packaging',
@@ -42,6 +43,12 @@ export default function FragmanAccountsView({ currentUser, storeConfig, refreshT
     vendor_name: '',
   });
 
+  const combinedTick = (refreshTick || 0) + localTick;
+  const bumpAll = useCallback(() => {
+    setLocalTick((t) => t + 1);
+    onUpdated?.();
+  }, [onUpdated]);
+
   const loadExpenses = useCallback(async () => {
     try {
       const res = await fetchFragmanOperatingExpenses();
@@ -51,13 +58,20 @@ export default function FragmanAccountsView({ currentUser, storeConfig, refreshT
 
   useEffect(() => {
     if (activeTab === 'operating_expenses') loadExpenses();
-  }, [activeTab, loadExpenses, refreshTick]);
+  }, [activeTab, loadExpenses, combinedTick]);
 
   const handleAddExpense = async (e) => {
     e.preventDefault();
     await createFragmanOperatingExpense(expForm);
     setExpForm({ category: 'packaging', title: '', amount: '', expense_date: new Date().toISOString().slice(0, 10), payment_method: 'cash', vendor_name: '' });
     loadExpenses();
+    bumpAll();
+  };
+
+  const handleDeleteExpense = async (expenseId) => {
+    await deleteFragmanOperatingExpense(expenseId);
+    loadExpenses();
+    bumpAll();
   };
 
   const tabs = [
@@ -92,7 +106,7 @@ export default function FragmanAccountsView({ currentUser, storeConfig, refreshT
 
       {activeTab === 'analysis' && (
         <FragmanFinancialAnalysisDashboard
-          refreshTick={refreshTick}
+          refreshTick={combinedTick}
           onNavigateToExpenses={() => setActiveTab('operating_expenses')}
         />
       )}
@@ -144,7 +158,7 @@ export default function FragmanAccountsView({ currentUser, storeConfig, refreshT
                     <td style={{ padding: '10px', fontWeight: 700 }}>{ex.title}</td>
                     <td style={{ padding: '10px', fontWeight: 800, color: '#F87171' }}>₹{Number(ex.amount).toFixed(2)}</td>
                     <td style={{ padding: '10px', textAlign: 'right' }}>
-                      <button type="button" className="btn btn-secondary" style={{ padding: '4px 8px', color: '#F87171' }} onClick={() => deleteFragmanOperatingExpense(ex.id).then(loadExpenses)}>
+                      <button type="button" className="btn btn-secondary" style={{ padding: '4px 8px', color: '#F87171' }} onClick={() => handleDeleteExpense(ex.id)}>
                         <Trash2 size={13} />
                       </button>
                     </td>
@@ -157,19 +171,19 @@ export default function FragmanAccountsView({ currentUser, storeConfig, refreshT
       )}
 
       {activeTab === 'invoices_ledger' && (
-        <FragmanSalesInvoicesLedgerView currentUser={currentUser} storeConfig={storeConfig} refreshTick={refreshTick} />
+        <FragmanSalesInvoicesLedgerView currentUser={currentUser} storeConfig={storeConfig} refreshTick={combinedTick} onUpdated={bumpAll} />
       )}
 
       {activeTab === 'counter_payouts' && (
-        <FragmanCounterPayoutsLedgerView refreshTick={refreshTick} />
+        <FragmanCounterPayoutsLedgerView currentUser={currentUser} refreshTick={combinedTick} onUpdated={bumpAll} />
       )}
 
       {activeTab === 'owner_ledger' && (
-        <FragmanOwnerExpenseLedger refreshTick={refreshTick} />
+        <FragmanOwnerExpenseLedger currentUser={currentUser} refreshTick={combinedTick} onUpdated={bumpAll} />
       )}
 
       {activeTab === 'product_report' && (
-        <FragmanProductReportView refreshTick={refreshTick} />
+        <FragmanProductReportView refreshTick={combinedTick} />
       )}
     </div>
   );

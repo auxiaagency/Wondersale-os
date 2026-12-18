@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, Eye, CreditCard, Edit3, History } from 'lucide-react';
-import { fetchFragmanSales, recordFragmanDuePayment, fetchFragmanEditLogs } from '../api/fragmanApi';
+import { Search, Eye, CreditCard, Edit3, History, Trash2 } from 'lucide-react';
+import { fetchFragmanSales, recordFragmanDuePayment, fetchFragmanEditLogs, deleteFragmanSaleOrder } from '../api/fragmanApi';
 import FragmanReceiptModal from '../pos/FragmanReceiptModal';
 import FragmanEditPastBillModal from './FragmanEditPastBillModal';
 
-export default function FragmanSalesInvoicesLedgerView({ currentUser, storeConfig, refreshTick }) {
+export default function FragmanSalesInvoicesLedgerView({ currentUser, storeConfig, refreshTick, onUpdated }) {
   const roleName = (currentUser?.role_details?.name || '').toLowerCase();
   const isAdminOrOwner = Boolean(
     currentUser?.is_owner ||
@@ -52,6 +52,20 @@ export default function FragmanSalesInvoicesLedgerView({ currentUser, storeConfi
     try {
       await recordFragmanDuePayment(order.id, { amount: raw, payment_method: 'cash' });
       loadOrders();
+      onUpdated?.();
+    } catch (err) {
+      window.alert(err.message);
+    }
+  };
+
+  const handleDeleteOrder = async (order) => {
+    if (!window.confirm(`Permanently delete invoice ${order.invoice_number}? Active batch ml (if still present) will be restored and Accounts & Finance will update immediately.`)) {
+      return;
+    }
+    try {
+      await deleteFragmanSaleOrder(order.id);
+      loadOrders();
+      onUpdated?.();
     } catch (err) {
       window.alert(err.message);
     }
@@ -154,11 +168,12 @@ export default function FragmanSalesInvoicesLedgerView({ currentUser, storeConfi
                 <tr><td colSpan={8} style={{ padding: '28px', textAlign: 'center', color: 'var(--text-muted)' }}>No invoices found.</td></tr>
               ) : (
                 orders.map((ord) => (
-                  <tr key={ord.id} style={{ borderBottom: '1px solid var(--border-subtle)', opacity: ord.is_superseded ? 0.55 : 1 }}>
+                  <tr key={ord.id} style={{ borderBottom: '1px solid var(--border-subtle)', opacity: (ord.is_superseded || ord.status === 'cancelled') ? 0.55 : 1 }}>
                     <td style={{ padding: '10px', fontFamily: 'monospace', fontWeight: 700 }}>
                       <div>{ord.invoice_number}</div>
                       {ord.is_edited_bill && <span className="edited-bill-badge">EDITED</span>}
                       {ord.is_superseded && <span style={{ fontSize: '0.68rem', color: '#F87171', display: 'block' }}>SUPERSEDED</span>}
+                      {ord.status === 'cancelled' && <span style={{ fontSize: '0.68rem', color: '#F87171', display: 'block', fontWeight: 800 }}>CANCELLED</span>}
                     </td>
                     <td style={{ padding: '10px', fontSize: '0.82rem' }}>{new Date(ord.created_at).toLocaleString('en-IN')}</td>
                     <td style={{ padding: '10px' }}>{ord.customer_name || ord.customer_phone || 'Walk-in'}</td>
@@ -174,7 +189,7 @@ export default function FragmanSalesInvoicesLedgerView({ currentUser, storeConfi
                     </td>
                     <td style={{ padding: '10px', textAlign: 'right' }}>
                       <div style={{ display: 'inline-flex', gap: '6px' }}>
-                        {Number(ord.balance_due) > 0 && !ord.is_superseded && (
+                        {Number(ord.balance_due) > 0 && !ord.is_superseded && ord.status !== 'cancelled' && (
                           <button type="button" className="btn btn-primary" style={{ padding: '4px 8px', fontSize: '0.74rem' }} onClick={() => handleSettleDue(ord)}>
                             <CreditCard size={13} /> Collect
                           </button>
@@ -182,6 +197,11 @@ export default function FragmanSalesInvoicesLedgerView({ currentUser, storeConfi
                         {isAdminOrOwner && !ord.is_superseded && (
                           <button type="button" className="btn btn-secondary" style={{ padding: '4px 8px', fontSize: '0.74rem' }} onClick={() => setEditingOrder(ord)} title="Edit Past Sale (Admin)">
                             <Edit3 size={13} />
+                          </button>
+                        )}
+                        {isAdminOrOwner && (
+                          <button type="button" className="btn btn-secondary" style={{ padding: '4px 8px', fontSize: '0.74rem', color: '#F87171' }} onClick={() => handleDeleteOrder(ord)} title="Delete Sale Permanently (Admin)">
+                            <Trash2 size={13} />
                           </button>
                         )}
                         <button type="button" className="btn btn-secondary" style={{ padding: '4px 8px', fontSize: '0.74rem' }} onClick={() => setSelectedOrder(ord)}>
@@ -205,7 +225,10 @@ export default function FragmanSalesInvoicesLedgerView({ currentUser, storeConfi
         <FragmanEditPastBillModal
           order={editingOrder}
           onClose={() => setEditingOrder(null)}
-          onSaved={() => loadOrders()}
+          onSaved={() => {
+            loadOrders();
+            onUpdated?.();
+          }}
         />
       )}
     </div>

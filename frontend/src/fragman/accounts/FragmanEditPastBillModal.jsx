@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, Plus, Trash2, Save, AlertCircle } from 'lucide-react';
-import { fetchFragmanPresets, editFragmanSaleOrder } from '../api/fragmanApi';
+import { fetchFragmanPresets, editFragmanSaleOrder, deleteFragmanSaleOrder } from '../api/fragmanApi';
 
 export default function FragmanEditPastBillModal({ order, onClose, onSaved }) {
   const [presets, setPresets] = useState([]);
@@ -67,11 +67,12 @@ export default function FragmanEditPastBillModal({ order, onClose, onSaved }) {
         notes,
         reason: reason.trim(),
         items: items.map((it) => ({
-          preset_id: Number(it.preset_id),
+          preset_id: it.preset_id ? Number(it.preset_id) : null,
           batch_id: it.batch_id ? Number(it.batch_id) : null,
           bottle_size_ml: Number(it.bottle_size_ml),
           quantity: Number(it.quantity),
           unit_selling_price: parseFloat(it.unit_selling_price || 0).toFixed(2),
+          item_name: it.item_name || '',
         })),
       };
       const updated = await editFragmanSaleOrder(order.id, payload);
@@ -79,6 +80,23 @@ export default function FragmanEditPastBillModal({ order, onClose, onSaved }) {
       onClose();
     } catch (err) {
       setError(err.message || 'Failed to update sale.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteBill = async () => {
+    if (!window.confirm(`Permanently delete invoice ${order.invoice_number}? Active batch ml (if still present) will be restored and Accounts & Finance will update immediately.`)) {
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await deleteFragmanSaleOrder(order.id);
+      onSaved?.({ deleted: true, id: order.id });
+      onClose();
+    } catch (err) {
+      setError(err.message || 'Failed to delete sale.');
     } finally {
       setSaving(false);
     }
@@ -141,7 +159,7 @@ export default function FragmanEditPastBillModal({ order, onClose, onSaved }) {
               <div key={idx} style={{ display: 'grid', gridTemplateColumns: '2fr 0.9fr 0.8fr 1fr auto', gap: '8px', alignItems: 'center' }}>
                 <select
                   className="form-select"
-                  required
+                  required={status !== 'cancelled' && !it.item_name}
                   value={it.preset_id}
                   onChange={(e) => {
                     const next = [...items];
@@ -150,7 +168,9 @@ export default function FragmanEditPastBillModal({ order, onClose, onSaved }) {
                     setItems(next);
                   }}
                 >
-                  <option value="">Select Fragrance...</option>
+                  <option value="">
+                    {it.item_name ? `${it.item_name} (Deleted Preset)` : 'Select Fragrance...'}
+                  </option>
                   {presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
                 <input
@@ -227,6 +247,17 @@ export default function FragmanEditPastBillModal({ order, onClose, onSaved }) {
             New Total: <span style={{ color: '#34D399' }}>₹{grandTotal.toFixed(2)}</span>
           </div>
           <div style={{ display: 'flex', gap: '10px' }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={saving}
+              onClick={handleDeleteBill}
+              style={{ color: '#F87171', borderColor: 'rgba(239,68,68,0.35)', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              title="Permanently delete this bill (Admin Only)"
+            >
+              <Trash2 size={14} />
+              <span>Delete Bill</span>
+            </button>
             <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
             <button type="submit" className="btn btn-primary" disabled={saving} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
               <Save size={15} />
