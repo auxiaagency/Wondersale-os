@@ -44,6 +44,7 @@ from .serializers import (
     FragmanDailyRegisterShiftSerializer,
     FragmanOperatingExpenseSerializer,
     FragmanOwnerExpenseRecordSerializer,
+    FragmanSaleOrderEditLogSerializer,
 )
 from .permissions import HasFragmanAccess, is_fragman_admin_or_owner, is_fragman_head_cashier_or_owner, is_fragman_strict_admin
 from .services.production import produce_perfume_batch, reverse_production_batch
@@ -962,6 +963,275 @@ class FragmanSaleOrderViewSet(viewsets.ModelViewSet):
             'gross_sales': float(gross),
             'total_due': float(due),
         })
+
+    @action(detail=False, methods=['get'], url_path='edit-logs')
+    def edit_logs(self, request):
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can view sale edit audit logs."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        logs = FragmanSaleOrderEditLog.objects.select_related('sale_order').all()[:200]
+        data = []
+        for log in logs:
+            row = FragmanSaleOrderEditLogSerializer(log).data
+            row['invoice_number'] = log.sale_order.invoice_number if log.sale_order else ''
+            row['edited_from_invoice'] = log.sale_order.edited_from_invoice if log.sale_order else ''
+            data.append(row)
+        return Response(data)
+
+    @action(detail=True, methods=['post'], url_path='edit-bill')
+    def edit_past_bill(self, request, pk=None):
+        """
+        Admin/Owner immutable past-bill edit:
+        - Restores ml from original items onto batches, deducts ml for amended items.
+        - Marks original bill as superseded (excluded from Accounts & Finance).
+        - Creates amended bill at original timestamp so Accounts & Finance updates immediately.
+        - Records immutable FragmanSaleOrderEditLog with before/after snapshots.
+        """
+        staff = getattr(request, 'staff_member', None)
+        if not is_fragman_strict_admin(staff):
+            return Response(
+                {"detail": "Only Admin or Owner accounts can edit past sales."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        staff_id, staff_name = _staff_meta(request)
+        data = request.data
+        reason = (data.get('reason') or '').strip()
+        if not reason:
+            raise ValidationError({"reason": "An edit reason is required for the audit log."})
+
+        with transaction.atomic():
+            orig = (
+                FragmanSaleOrder.objects
+                .select_for_update()
+                .prefetch_related('items')
+                .filter(pk=pk)
+                .first()
+            )
+            if not orig:
+                raise ValidationError({"detail": "Sale order not found."})
+            if orig.is_superseded:
+                raise ValidationError({"detail": "This bill has already been superseded by a newer edit."})
+
+            prev_snapshot = {
+                'invoice_number': orig.invoice_number,
+                'customer_name': orig.customer_name,
+                'customer_phone': orig.customer_phone,
+                'payment_method': orig.payment_method,
+                'subtotal': str(orig.subtotal),
+                'discount_amount': str(orig.discount_amount),
+                'total_amount': str(orig.total_amount),
+                'amount_paid': str(orig.amount_paid),
+                'status': orig.status,
+                'items': [
+                    {
+                        'item_name': it.item_name,
+                        'preset_id': it.preset_id,
+                        'batch_id': it.batch_id,
+                        'batch_number': it.batch_number_snapshot,
+                        'bottle_size_ml': str(it.bottle_size_ml_snapshot),
+                        'quantity': it.quantity,
+                        'unit_selling_price': str(it.unit_selling_price),
+                        'total_price': str(it.total_price),
+                    }
+                    for it in orig.items.all()
+                ],
+            }
+
+            # 1. Restore ml from original items
+            for oi in orig.items.all():
+                if oi.batch_id and not oi.is_return:
+                    b = FragmanProductionBatch.objects.select_for_update().get(id=oi.batch_id)
+                    restore_ml = (Decimal(oi.bottle_size_ml_snapshot or 0) * Decimal(oi.quantity or 0)).quantize(Decimal('0.001'))
+                    b.volume_remaining_ml = (Decimal(b.volume_remaining_ml) + restore_ml).quantize(Decimal('0.001'))
+                    if b.status == FragmanProductionBatch.STATUS_DEPLETED and b.volume_remaining_ml > 0:
+                        b.status = FragmanProductionBatch.STATUS_ACTIVE
+                    b.save(update_fields=['volume_remaining_ml', 'status'])
+
+            items_payload = data.get('items')
+            if not items_payload:
+                raise ValidationError({"items": "Amended bill must contain at least one item."})
+
+            # 2. Deduct ml for amended items
+            new_lines = []
+            subtotal = Decimal('0.00')
+            for row in items_payload:
+                qty = int(row.get('quantity', 1))
+                if qty <= 0:
+                    raise ValidationError({"items": "Item quantity must be at least 1."})
+                bottle_size_ml = Decimal(str(row.get('bottle_size_ml') or '50')).quantize(Decimal('0.01'))
+                preset_id = int(row['preset_id'])
+                preset = FragmanPerfumePreset.objects.get(id=preset_id)
+                bid = row.get('batch_id')
+                batch = (
+                    FragmanProductionBatch.objects.select_for_update().get(id=int(bid))
+                    if bid
+                    else FragmanProductionBatch.objects.select_for_update()
+                    .filter(preset_id=preset_id, status=FragmanProductionBatch.STATUS_ACTIVE)
+                    .order_by('made_at', 'id')
+                    .first()
+                )
+                if not batch:
+                    raise ValidationError({"detail": f"No active batch found for {preset.name}."})
+
+                deduct_ml = (bottle_size_ml * Decimal(qty)).quantize(Decimal('0.001'))
+                if Decimal(batch.volume_remaining_ml) < deduct_ml:
+                    raise ValidationError({
+                        "detail": f"Batch {batch.batch_number} only has {Decimal(batch.volume_remaining_ml):g} ml available (need {deduct_ml:g} ml)."
+                    })
+
+                batch.volume_remaining_ml = (Decimal(batch.volume_remaining_ml) - deduct_ml).quantize(Decimal('0.001'))
+                if batch.volume_remaining_ml <= 0:
+                    batch.volume_remaining_ml = Decimal('0.000')
+                    batch.status = FragmanProductionBatch.STATUS_DEPLETED
+                batch.save(update_fields=['volume_remaining_ml', 'status'])
+
+                unit_price = Decimal(str(row.get('unit_selling_price', '0'))).quantize(Decimal('0.01'))
+                line_total = (unit_price * Decimal(qty)).quantize(Decimal('0.01'))
+                subtotal += line_total
+                unit_cost = (Decimal(batch.cost_per_ml or 0) * bottle_size_ml).quantize(Decimal('0.01'))
+
+                new_lines.append(FragmanSaleOrderItem(
+                    preset=preset,
+                    batch=batch,
+                    item_name=f"{preset.name} {float(bottle_size_ml):g}ml",
+                    item_uid=preset.uid or preset.code,
+                    preset_name_snapshot=preset.name,
+                    bottle_size_ml_snapshot=bottle_size_ml,
+                    volume_deducted_ml=deduct_ml,
+                    batch_number_snapshot=batch.batch_number,
+                    batch_made_at_snapshot=batch.made_at,
+                    unit_cost_price=unit_cost,
+                    unit_selling_price=unit_price,
+                    unit_mrp=unit_price,
+                    quantity=qty,
+                    total_price=line_total,
+                    hsn_code_snapshot=preset.hsn_code or '3303',
+                    hsn_gst_rate_snapshot=preset.gst_rate,
+                ))
+
+            discount_amt = Decimal(str(data.get('discount_amount', orig.discount_amount) or '0')).quantize(Decimal('0.01'))
+            total_amount = max(Decimal('0.00'), subtotal - discount_amt).quantize(Decimal('0.01'))
+            payment_method = (data.get('payment_method') or orig.payment_method or 'cash').lower()
+            requested_status = data.get('status')
+            if requested_status == FragmanSaleOrder.STATUS_CANCELLED:
+                # If cancelling bill, restore newly deducted ml back
+                for nl in new_lines:
+                    if nl.batch_id:
+                        b = FragmanProductionBatch.objects.select_for_update().get(id=nl.batch_id)
+                        b.volume_remaining_ml = (Decimal(b.volume_remaining_ml) + Decimal(nl.volume_deducted_ml)).quantize(Decimal('0.001'))
+                        b.status = FragmanProductionBatch.STATUS_ACTIVE
+                        b.save(update_fields=['volume_remaining_ml', 'status'])
+
+            cfg = FragmanStoreConfig.get_active_config()
+            if cfg.enable_gst and requested_status != FragmanSaleOrder.STATUS_CANCELLED:
+                gst_rate = Decimal(cfg.gst_rate or 18)
+                tax_amount = (total_amount * gst_rate / (Decimal('100') + gst_rate)).quantize(Decimal('0.01'))
+            else:
+                tax_amount = Decimal('0.00')
+
+            amount_paid = Decimal(str(data.get('amount_paid', total_amount) or '0')).quantize(Decimal('0.01'))
+            if requested_status == FragmanSaleOrder.STATUS_CANCELLED:
+                order_status = FragmanSaleOrder.STATUS_CANCELLED
+                balance_due = Decimal('0.00')
+            else:
+                balance_due = max(Decimal('0.00'), total_amount - amount_paid)
+                order_status = FragmanSaleOrder.STATUS_COMPLETED if balance_due <= 0 else FragmanSaleOrder.STATUS_PARTIAL
+
+            base_inv = orig.invoice_number.split('-E')[0]
+            edit_seq = 1
+            candidate_inv = f"{base_inv}-E{edit_seq}"
+            while FragmanSaleOrder.objects.filter(invoice_number=candidate_inv).exists():
+                edit_seq += 1
+                candidate_inv = f"{base_inv}-E{edit_seq}"
+
+            new_order = FragmanSaleOrder.objects.create(
+                invoice_number=candidate_inv,
+                cashier_staff_id=orig.cashier_staff_id,
+                cashier_name=orig.cashier_name,
+                customer=orig.customer,
+                customer_phone=(data.get('customer_phone') if data.get('customer_phone') is not None else orig.customer_phone),
+                customer_name=(data.get('customer_name') if data.get('customer_name') is not None else orig.customer_name),
+                customer_email=orig.customer_email,
+                customer_gst_number=(data.get('customer_gst_number') if data.get('customer_gst_number') is not None else orig.customer_gst_number),
+                subtotal=subtotal,
+                tax_amount=tax_amount,
+                discount_amount=discount_amt,
+                total_amount=total_amount,
+                payment_method=payment_method,
+                amount_paid=amount_paid,
+                balance_due=balance_due,
+                initial_payment_method=payment_method,
+                is_fully_paid=(balance_due <= 0),
+                status=order_status,
+                register_shift=orig.register_shift,
+                notes=(data.get('notes') if data.get('notes') is not None else orig.notes),
+                is_edited_bill=True,
+                edited_from=orig,
+                edited_from_invoice=orig.invoice_number,
+                created_at=orig.created_at,
+            )
+            for nl in new_lines:
+                nl.sale_order = new_order
+                nl.save()
+
+            if amount_paid > 0 and order_status != FragmanSaleOrder.STATUS_CANCELLED:
+                FragmanOrderPaymentTransaction.objects.create(
+                    order=new_order,
+                    amount=amount_paid,
+                    payment_method=payment_method if payment_method != 'split' else 'cash',
+                    collected_by_staff_id=staff_id,
+                    collected_by_name=staff_name,
+                    notes=f"Amended bill payment ({reason})",
+                )
+
+            orig.is_superseded = True
+            orig.superseded_by = new_order
+            orig.save(update_fields=['is_superseded', 'superseded_by', 'updated_at'])
+
+            new_snapshot = {
+                'invoice_number': new_order.invoice_number,
+                'customer_name': new_order.customer_name,
+                'customer_phone': new_order.customer_phone,
+                'payment_method': new_order.payment_method,
+                'subtotal': str(new_order.subtotal),
+                'discount_amount': str(new_order.discount_amount),
+                'total_amount': str(new_order.total_amount),
+                'amount_paid': str(new_order.amount_paid),
+                'status': new_order.status,
+                'items': [
+                    {
+                        'item_name': nl.item_name,
+                        'preset_id': nl.preset_id,
+                        'batch_id': nl.batch_id,
+                        'batch_number': nl.batch_number_snapshot,
+                        'bottle_size_ml': str(nl.bottle_size_ml_snapshot),
+                        'quantity': nl.quantity,
+                        'unit_selling_price': str(nl.unit_selling_price),
+                        'total_price': str(nl.total_price),
+                    }
+                    for nl in new_lines
+                ],
+            }
+
+            FragmanSaleOrderEditLog.objects.create(
+                sale_order=new_order,
+                edited_by_staff_id=staff_id,
+                edited_by_name=staff_name,
+                reason=reason,
+                changes_summary={
+                    'old_total': str(orig.total_amount),
+                    'new_total': str(new_order.total_amount),
+                    'old_status': orig.status,
+                    'new_status': new_order.status,
+                },
+                previous_snapshot=prev_snapshot,
+                new_snapshot=new_snapshot,
+            )
+
+        return Response(FragmanSaleOrderSerializer(new_order).data, status=status.HTTP_200_OK)
 
 
 class FragmanCounterPayoutViewSet(viewsets.ModelViewSet):

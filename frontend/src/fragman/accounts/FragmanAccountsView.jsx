@@ -157,7 +157,7 @@ export default function FragmanAccountsView({ currentUser, storeConfig, refreshT
       )}
 
       {activeTab === 'invoices_ledger' && (
-        <FragmanSalesInvoicesLedgerView storeConfig={storeConfig} refreshTick={refreshTick} />
+        <FragmanSalesInvoicesLedgerView currentUser={currentUser} storeConfig={storeConfig} refreshTick={refreshTick} />
       )}
 
       {activeTab === 'counter_payouts' && (

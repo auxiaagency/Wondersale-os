@@ -139,3 +139,46 @@ class FragmanSuiteTestCase(TestCase):
         self.assertEqual(perfumes[0]['bottle_sizes'][0]['units_sold'], 2)
         self.assertEqual(perfumes[0]['bottle_sizes'][1]['size_label'], '100ml')
         self.assertEqual(perfumes[0]['bottle_sizes'][1]['units_sold'], 1)
+
+        # 6. Admin-only Edit Past Sale + Audit Logs
+        order_id = checkout_res.data['id']
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer tok_cash_01')
+        self.assertEqual(
+            self.client.post(f'/api/fragman/sales/{order_id}/edit-bill/', {
+                'reason': 'Unauthorized test',
+                'items': [
+                    {'preset_id': preset_id, 'batch_id': batch_id, 'bottle_size_ml': '50', 'quantity': 1, 'unit_selling_price': '300.00'},
+                ],
+            }, format='json').status_code,
+            403,
+        )
+        self.assertEqual(self.client.get('/api/fragman/sales/edit-logs/').status_code, 403)
+
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer tok_owner_01')
+        edit_res = self.client.post(f'/api/fragman/sales/{order_id}/edit-bill/', {
+            'customer_name': 'Aarav Updated',
+            'payment_method': 'cash',
+            'reason': 'Customer upgraded second bottle',
+            'items': [
+                {'preset_id': preset_id, 'batch_id': batch_id, 'bottle_size_ml': '50', 'quantity': 1, 'unit_selling_price': '300.00'},
+                {'preset_id': preset_id, 'batch_id': batch_id, 'bottle_size_ml': '100', 'quantity': 2, 'unit_selling_price': '500.00'},
+            ],
+        }, format='json')
+        self.assertEqual(edit_res.status_code, 200)
+        self.assertEqual(Decimal(edit_res.data['total_amount']), Decimal('1300.00'))
+        self.assertTrue(edit_res.data['is_edited_bill'])
+        self.assertTrue(FragmanSaleOrder.objects.get(id=order_id).is_superseded)
+        self.assertEqual(FragmanProductionBatch.objects.get(id=batch_id).volume_remaining_ml, Decimal('250.000'))
+
+        # Financial analysis updates to amended bill (1300.00) and new bottle ranking (100ml: 2, 50ml: 1)
+        fa_after = self.client.get('/api/fragman/financial-analysis/?all_time=true')
+        self.assertEqual(fa_after.status_code, 200)
+        self.assertEqual(Decimal(str(fa_after.data['summary']['net_sales'])), Decimal('1300.00'))
+        perfumes_after = fa_after.data['perfumes_ranking']
+        self.assertEqual(perfumes_after[0]['bottle_sizes'][0]['size_label'], '100ml')
+        self.assertEqual(perfumes_after[0]['bottle_sizes'][0]['units_sold'], 2)
+
+        logs_res = self.client.get('/api/fragman/sales/edit-logs/')
+        self.assertEqual(logs_res.status_code, 200)
+        self.assertEqual(len(logs_res.data), 1)
+        self.assertEqual(logs_res.data[0]['reason'], 'Customer upgraded second bottle')

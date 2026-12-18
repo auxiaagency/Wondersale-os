@@ -145,6 +145,8 @@ export const fetchFragmanSales = (params = {}) => {
 export const checkoutFragmanSale = (data) => jsonRequest('/sales/checkout/', 'POST', data);
 export const processFragmanReturn = (data) => jsonRequest('/sales/process-return/', 'POST', data);
 export const recordFragmanDuePayment = (orderId, data) => jsonRequest(`/sales/${orderId}/record-payment/`, 'POST', data);
+export const editFragmanSaleOrder = (orderId, data) => jsonRequest(`/sales/${orderId}/edit-bill/`, 'POST', data);
+export const fetchFragmanEditLogs = () => apiRequest('/sales/edit-logs/');
 export const sendFragmanSaleWhatsApp = (orderId, pdfBlob = null) => {
   const form = new FormData();
   if (pdfBlob) form.append('pdf', pdfBlob, `Fragman_Bill_${orderId}.pdf`);

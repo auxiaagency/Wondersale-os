@@ -12,6 +12,7 @@ import {
   Archive,
   X,
   Trash2,
+  Edit3,
 } from 'lucide-react';
 import {
   fetchFragmanOverview,
@@ -22,6 +23,7 @@ import {
   toggleFragmanBatchLocation,
 } from '../api/fragmanApi';
 import FragmanReceiptModal from '../pos/FragmanReceiptModal';
+import FragmanEditPastBillModal from '../accounts/FragmanEditPastBillModal';
 
 export default function FragmanOverviewView({ currentUser, storeConfig, refreshTick, onNavigateTab }) {
   const roleName = (currentUser?.role_details?.name || '').toLowerCase();
@@ -43,6 +45,7 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
   const [togglingId, setTogglingId] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const [selectedReceiptOrder, setSelectedReceiptOrder] = useState(null);
+  const [editingOrder, setEditingOrder] = useState(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -440,15 +443,29 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
                     </td>
                     <td style={{ padding: '10px', fontWeight: 800 }}>₹{Number(ord.total_amount).toFixed(2)}</td>
                     <td style={{ padding: '10px', textAlign: 'right' }}>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedReceiptOrder(ord)}
-                        className="btn btn-secondary"
-                        style={{ fontSize: '0.75rem', padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                      >
-                        <Eye size={14} />
-                        <span>View</span>
-                      </button>
+                      <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedReceiptOrder(ord)}
+                          className="btn btn-secondary"
+                          style={{ fontSize: '0.75rem', padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                        >
+                          <Eye size={14} />
+                          <span>View</span>
+                        </button>
+                        {isAdminOrOwner && !ord.is_superseded && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingOrder(ord)}
+                            className="btn btn-secondary"
+                            style={{ fontSize: '0.75rem', padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px', color: '#F59E0B' }}
+                            title="Edit Past Sale (Admin Only)"
+                          >
+                            <Edit3 size={14} />
+                            <span>Edit</span>
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -463,6 +480,17 @@ export default function FragmanOverviewView({ currentUser, storeConfig, refreshT
           order={selectedReceiptOrder}
           storeConfig={storeConfig}
           onClose={() => setSelectedReceiptOrder(null)}
+        />
+      )}
+
+      {editingOrder && (
+        <FragmanEditPastBillModal
+          order={editingOrder}
+          onClose={() => setEditingOrder(null)}
+          onSaved={() => {
+            setEditingOrder(null);
+            loadAll();
+          }}
         />
       )}
     </div>
