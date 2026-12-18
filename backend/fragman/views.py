@@ -1,7 +1,7 @@
 import io
 from decimal import Decimal
 from django.db import transaction
-from django.db.models import Q, Count, Sum
+from django.db.models import Q, Count, Sum, ProtectedError
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import viewsets, status
@@ -178,6 +178,18 @@ class FragmanRawMaterialViewSet(viewsets.ModelViewSet):
             qs = qs.filter(Q(name__icontains=search) | Q(sku__icontains=search) | Q(supplier_name__icontains=search))
         return qs
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            used_in = list(instance.preset_usages.values_list('preset__name', flat=True).distinct())
+            preset_list = ', '.join(used_in) if used_in else 'one or more perfume presets'
+            return Response(
+                {"detail": f"Cannot delete '{instance.name}' because it is used in: {preset_list}. Remove it from those presets first."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
     def perform_create(self, serializer):
         rm = serializer.save()
         if Decimal(rm.stock_qty or 0) > 0:
@@ -309,6 +321,16 @@ class FragmanPerfumePresetViewSet(viewsets.ModelViewSet):
         if search:
             qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search) | Q(uid__icontains=search))
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response(
+                {"detail": f"Cannot delete preset '{instance.name}' because it has existing production batches."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
     @action(detail=True, methods=['post'])
     def produce(self, request, pk=None):

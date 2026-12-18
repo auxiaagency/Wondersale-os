@@ -15,6 +15,7 @@ import {
   fetchFragmanPresets,
   createFragmanPreset,
   updateFragmanPreset,
+  deleteFragmanPreset,
   fetchFragmanRawMaterials,
   produceFragmanBatch,
 } from '../api/fragmanApi';
@@ -260,6 +261,18 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
     }
   };
 
+  const handleDeletePreset = async (p) => {
+    if (!window.confirm(`Delete perfume preset "${p.name}"?`)) return;
+    try {
+      await deleteFragmanPreset(p.id);
+      setFeedback({ type: 'success', msg: `Deleted perfume preset "${p.name}".` });
+      loadData();
+      onUpdated?.();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err.message });
+    }
+  };
+
   const openProduceModal = (preset) => {
     setProducePreset(preset);
     setVolumeMl('500');
@@ -369,9 +382,14 @@ export default function FragmanPresetsView({ refreshTick, onUpdated }) {
                     {p.uid || p.code} • Cost: ₹{Number(p.cost_per_ml || 0).toFixed(2)}/ml • Stock: <strong style={{ color: '#38BDF8' }}>{Number(p.total_available_ml || 0).toFixed(0)} ml</strong>
                   </div>
                 </div>
-                <button type="button" className="btn btn-secondary" style={{ padding: '5px 8px' }} onClick={() => openEditPreset(p)} title="Edit Preset & Prices">
-                  <Edit3 size={14} />
-                </button>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button type="button" className="btn btn-secondary" style={{ padding: '5px 8px' }} onClick={() => openEditPreset(p)} title="Edit Preset & Prices">
+                    <Edit3 size={14} />
+                  </button>
+                  <button type="button" className="btn btn-secondary" style={{ padding: '5px 8px', color: '#F87171' }} onClick={() => handleDeletePreset(p)} title="Delete Preset">
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               </div>
 
               {/* Formula Breakdown */}

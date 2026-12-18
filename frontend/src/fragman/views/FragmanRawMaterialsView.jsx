@@ -9,11 +9,13 @@ import {
   History,
   X,
   AlertTriangle,
+  Trash2,
 } from 'lucide-react';
 import {
   fetchFragmanRawMaterials,
   createFragmanRawMaterial,
   updateFragmanRawMaterial,
+  deleteFragmanRawMaterial,
   restockFragmanRawMaterial,
   adjustFragmanRawMaterial,
   fetchFragmanRawMaterialMovements,
@@ -187,6 +189,20 @@ export default function FragmanRawMaterialsView({ refreshTick, onUpdated }) {
     }
   };
 
+  const handleDeleteMaterial = async (rm) => {
+    if (!window.confirm(`Delete raw material "${rm.name}" (${rm.sku})? This will also remove its stock movement logs.`)) {
+      return;
+    }
+    try {
+      await deleteFragmanRawMaterial(rm.id);
+      setFeedback({ type: 'success', msg: `Deleted raw material "${rm.name}".` });
+      loadMaterials();
+      onUpdated?.();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err.message });
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       {feedback && (
@@ -316,6 +332,15 @@ export default function FragmanRawMaterialsView({ refreshTick, onUpdated }) {
                       </button>
                       <button type="button" className="btn btn-secondary" style={{ padding: '5px 9px', fontSize: '0.75rem' }} onClick={() => openEditModal(rm)} title="Edit">
                         <Edit3 size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '5px 9px', fontSize: '0.75rem', color: '#F87171' }}
+                        onClick={() => handleDeleteMaterial(rm)}
+                        title="Delete Raw Material"
+                      >
+                        <Trash2 size={13} />
                       </button>
                     </div>
                   </td>
